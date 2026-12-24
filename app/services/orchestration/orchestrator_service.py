@@ -297,6 +297,13 @@ class OrchestrationService:
             for a in db_artifacts
         ]
 
+        run_limitations: list[str] = []
+        p05_result = project_results.get(ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM)
+        if p05_result and p05_result.is_simulated_cost:
+            run_limitations.append(
+                "Project 05 executed in simulated mode; live safety verification was not performed."
+            )
+
         unified_result = self.aggregator.assemble_unified_result(
             evaluation_run_id=run.id,
             workflow_name=run.configuration.get("workflow_name", "evaluation_workflow"),
@@ -311,9 +318,7 @@ class OrchestrationService:
             ),
             total_cost_usd=sum(res.actual_cost_usd for res in project_results.values()),
             is_simulated_cost=all(res.is_simulated_cost for res in project_results.values()),
-            limitations=[
-                "Project 05 executed in simulated mode per Phase 5.0 architecture specification."
-            ],
+            limitations=run_limitations,
             created_at=run.created_at.isoformat(),
             completed_at=completed_at.isoformat(),
         )

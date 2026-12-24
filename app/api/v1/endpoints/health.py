@@ -36,11 +36,14 @@ async def ready() -> dict[str, Any]:
             await conn.execute(text("SELECT 1"))
             db_ok = True
     except Exception as exc:
+        from app.core.logging import logger
+
+        logger.error("Readiness database check failed: %s", exc)
         return {
             "status": "degraded",
             "service": settings.PROJECT_NAME,
             "database_connected": False,
-            "error": str(exc),
+            "error": "database_unavailable",
         }
 
     return {

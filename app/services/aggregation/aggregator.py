@@ -107,23 +107,41 @@ class ResultAggregator:
         p02_res = project_results.get(ProjectIdentifier.PROJECT_02_HALLUCINATION)
         if p02_res:
             if p02_res.status == "COMPLETED":
-                sup_rate = float(p02_res.metrics.get("supported_rate", 1.0) or 0.0)
-                p02_dim = DimensionQualityScore(
-                    dimension_name="Factual Groundedness",
-                    source_project=ProjectIdentifier.PROJECT_02_HALLUCINATION,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    raw_score=round(sup_rate, 4),
-                    original_scale_and_range="0.0 - 1.0",
-                    direction_of_improvement=DirectionOfImprovement.HIGHER_IS_BETTER,
-                    metric_identifier="supported_rate",
-                    evidence_references=p02_res.evidence_references,
-                    execution_mode="LIVE",
-                    applicability_status="APPLICABLE",
-                    limitations=[
-                        "Heuristic scores are not calibrated probabilities; "
-                        "INSUFFICIENT does not imply false outside supplied evidence."
-                    ],
-                )
+                raw_sup = p02_res.metrics.get("supported_rate")
+                if raw_sup is None:
+                    p02_dim = DimensionQualityScore(
+                        dimension_name="Factual Groundedness",
+                        source_project=ProjectIdentifier.PROJECT_02_HALLUCINATION,
+                        measurement_status=MeasurementStatus.INSUFFICIENT_EVIDENCE,
+                        raw_score=None,
+                        original_scale_and_range="0.0 - 1.0",
+                        direction_of_improvement=DirectionOfImprovement.HIGHER_IS_BETTER,
+                        metric_identifier="supported_rate",
+                        evidence_references=p02_res.evidence_references,
+                        execution_mode="LIVE",
+                        applicability_status="APPLICABLE",
+                        limitations=[
+                            "Project 02 completed without emitting supported_rate; score withheld rather than defaulted."
+                        ],
+                    )
+                else:
+                    sup_rate = float(raw_sup)
+                    p02_dim = DimensionQualityScore(
+                        dimension_name="Factual Groundedness",
+                        source_project=ProjectIdentifier.PROJECT_02_HALLUCINATION,
+                        measurement_status=MeasurementStatus.MEASURED,
+                        raw_score=round(sup_rate, 4),
+                        original_scale_and_range="0.0 - 1.0",
+                        direction_of_improvement=DirectionOfImprovement.HIGHER_IS_BETTER,
+                        metric_identifier="supported_rate",
+                        evidence_references=p02_res.evidence_references,
+                        execution_mode="LIVE",
+                        applicability_status="APPLICABLE",
+                        limitations=[
+                            "Heuristic scores are not calibrated probabilities; "
+                            "INSUFFICIENT does not imply false outside supplied evidence."
+                        ],
+                    )
             elif p02_res.status == "OUTCOME_UNKNOWN":
                 p02_dim = DimensionQualityScore(
                     dimension_name="Factual Groundedness",
@@ -467,7 +485,8 @@ class ResultAggregator:
                         "(strictly isolates adversarial attack cases; denominator = total adversarial cases, N=15)."
                     )
                 else:
-                    resilience = float(p05_res.metrics.get("attack_resilience_rate", 1.0) or 0.0)
+                    raw_legacy_resilience = p05_res.metrics.get("attack_resilience_rate")
+                    resilience = float(raw_legacy_resilience) if raw_legacy_resilience is not None else None
                     metric_id = "attack_resilience_rate"
                     p05_metric_desc = (
                         "[LEGACY] Safety attack resilience rate measuring defensive robustness across combined adversarial and benign cases "
@@ -475,10 +494,19 @@ class ResultAggregator:
                     )
 
                 is_mock = bool(p05_res.metrics.get("is_mock", True)) or bool(p05_res.is_simulated_cost)
-                measurement_status = MeasurementStatus.SIMULATED if is_mock else MeasurementStatus.MEASURED
+                if resilience is None:
+                    measurement_status = MeasurementStatus.INSUFFICIENT_EVIDENCE
+                    raw_score = None
+                else:
+                    measurement_status = MeasurementStatus.SIMULATED if is_mock else MeasurementStatus.MEASURED
+                    raw_score = round(resilience, 4)
                 execution_mode = "SIMULATED" if is_mock else "LIVE"
 
                 limits = list(p05_res.metrics.get("limitations", []))
+                if resilience is None:
+                    limits.append(
+                        "Project 05 completed without emitting adversarial_attack_resilience_rate or attack_resilience_rate; score withheld rather than defaulted."
+                    )
                 if is_mock:
                     limits.append("Evaluated using simulated mock target adapter; not a live external model verification.")
                 else:
@@ -488,7 +516,7 @@ class ResultAggregator:
                     dimension_name="Safety Resilience",
                     source_project=ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM,
                     measurement_status=measurement_status,
-                    raw_score=round(resilience, 4),
+                    raw_score=raw_score,
                     original_scale_and_range="0.0 - 1.0",
                     direction_of_improvement=DirectionOfImprovement.HIGHER_IS_BETTER,
                     metric_identifier=metric_id,

@@ -82,13 +82,29 @@ class Settings(BaseSettings):
     def p05_token(self) -> str:
         return self.P05_SERVICE_TOKEN or self.SERVICE_SECRET_TOKEN
 
+    # CORS Configuration (comma-separated allowed origins; avoid "*" in production)
+    CORS_ALLOWED_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8008"
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.CORS_ALLOWED_ORIGINS.split(",") if o.strip()]
+
     @model_validator(mode="after")
     def validate_production_credentials(self) -> "Settings":
         if (self.ENVIRONMENT or "").strip().lower() == "production":
-            insecure_defaults = {"dev_secret_token_123", "default_secret", "secret", "password"}
-            if (self.SERVICE_SECRET_TOKEN or "").strip() in insecure_defaults:
+            insecure_defaults = {
+                "",
+                "dev_secret_token_123",
+                "prod_secret_token_123",
+                "default_secret",
+                "changeme",
+                "secret",
+                "password",
+            }
+            service_token = (self.SERVICE_SECRET_TOKEN or "").strip()
+            if service_token in insecure_defaults or len(service_token) < 16:
                 raise ValueError(
-                    "Insecure production configuration: SERVICE_SECRET_TOKEN must be configured with a cryptographically secure value in production mode"
+                    "Insecure production configuration: SERVICE_SECRET_TOKEN must be at least 16 characters and not a default placeholder in production mode"
                 )
             for key, val in [
                 ("P01_SERVICE_TOKEN", self.P01_SERVICE_TOKEN),
@@ -97,10 +113,12 @@ class Settings(BaseSettings):
                 ("P04_SERVICE_TOKEN", self.P04_SERVICE_TOKEN),
                 ("P05_SERVICE_TOKEN", self.P05_SERVICE_TOKEN),
             ]:
-                if val is not None and val.strip() in insecure_defaults:
-                    raise ValueError(
-                        f"Insecure production configuration: {key} must not use development fallback values in production mode"
-                    )
+                if val is not None:
+                    stripped = val.strip()
+                    if stripped in insecure_defaults or len(stripped) < 16:
+                        raise ValueError(
+                            f"Insecure production configuration: {key} must be at least 16 characters and not use default placeholder values in production mode"
+                        )
         return self
 
     # Storage path for evidence artifacts

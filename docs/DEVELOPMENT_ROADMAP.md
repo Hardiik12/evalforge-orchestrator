@@ -1,29 +1,33 @@
 # Development Roadmap — P06 EvalForge Orchestrator
 
-**Classification:** **Functional backend prototype (NOT production-ready; missing inbound auth)**
+**Classification:** **Functional backend prototype** (NOT production-ready)
 
-## 1. Current Verified Capabilities
-- Decoupled 5-dimension aggregation (`retrieval_quality`, `factual_groundedness`, `qualitative_rubric_alignment`, `prompt_robustness_and_determinism`, `safety_resilience`), explicit measurement statuses, `Idempotency-Key` protection, durable dispatch schema, 3 Alembic migrations, outbound per-service credentials, and `116/116` unit/mock tests passing.
+## 1. Completed in This Audit (2026-12-25)
+- Enforced constant-time inbound authentication across `/api/v1/evaluations*` with dual-header conflict rejection and fail-closed `500` on blank server token.
+- Hardened `validate_production_credentials` (blocks `prod_secret_token_123`, `changeme`, and `<16`-char secrets) and removed insecure fallbacks from `docker-compose.yml`.
+- Replaced wildcard CORS + credentials with configurable `CORS_ALLOWED_ORIGINS`.
+- Sanitized `GET /api/v1/ready` database errors.
+- Fixed `P05SafetyRedTeamClient` fallback token (`settings.p05_token`), removed unconditional P05 simulated-mode limitation string, and stopped silently defaulting missing P02/P05 metrics to `1.0`.
+- Added 15 new unit/security tests (`131 passed, 35 skipped`).
 
-## 2. Missing Functionality & Critical Gaps
-- **Missing inbound authentication** on `/api/v1/evaluations` (`HTTP 200` returned without token).
-- **Wildcard CORS (`*`) with `allow_credentials=True`.**
-- **`prod_secret_token_123` fallback** in `docker-compose.yml` bypasses `config.py`'s `insecure_defaults` list.
-- **No frontend UI** in P06 itself (P03 and P04 have standalone dashboards; platform dashboard does not yet exist).
-- **No live multi-service E2E or PostgreSQL concurrency verification in this pass** (`35` tests skipped).
-- **No non-root container user, pinned lockfile, TLS, rate limiting, or Prometheus/OTel metrics.**
+## 2. Prioritized Next Milestones
 
-## 3. Improvements by Area
-- **Security (P0):** Enforce inbound authentication (`verify_service_token` / OIDC JWT) across `/api/v1/evaluations*`, tighten CORS, reject `prod_secret_token_123` and `<16`-char secrets in production, and require mandatory secrets in `docker-compose.yml` (`${VAR:?required}`).
-- **Architecture:** Add a unified contract package (or JSON Schema codegen) so P01–P06 stop duplicating `shared_contract.py` / `shared_evidence.py`; add durable background dispatcher worker process.
-- **Observability:** Propagate W3C TraceContext / `X-Request-ID` end-to-end across P01–P05, add OpenTelemetry spans and Prometheus metrics.
-- **Performance & Scalability:** Parallel DAG step fan-out with per-service circuit breakers and bulkheads on PostgreSQL.
-- **Deployment:** Private GitHub repo, CI with Postgres service container, Kubernetes/Helm manifests or hardened Compose with mTLS/internal network segmentation.
+### Milestone 1 — Execution & Persistence Correctness (P1)
+- Persist per-step `metrics` JSON and `is_simulated_cost` on `workflow_steps` (or a dedicated step-result table) so `GET /api/v1/evaluations/{id}/summary` returns real historical scores and preserves `SKIPPED` / `OUTCOME_UNKNOWN`.
+- Fix `execute_workflow` cancellation race so breaking out on `CANCELLED` exits immediately without overwriting terminal status.
+- Propagate cancellation HTTP calls to in-flight P03/P04/P05 executions and enforce `EvaluationRequest.timeout_seconds` deadlines.
+- Replace random `uuid4().hex` `content_hash` / `mem://` URIs in `EvidenceArtifactModel` with real SHA-256 digests and filesystem/object storage under `ARTIFACT_STORAGE_PATH`.
+- Remove the hardcoded P01 fallback dataset UUID in `StepDispatcher` (fail with `422` when omitted).
 
-## 4. Real-World Use Cases & Target Users
-- AI platform teams wanting one durable control plane coordinating retrieval, groundedness, rubric quality, prompt regression, and safety audits in CI/CD without scalar score commingling.
+### Milestone 2 — Durable Background Worker & Reliability (P1)
+- Align `DispatchRecord` initial status (`NOT_DISPATCHED` vs. `PENDING`) and implement a dedicated async worker process invoking `claim_next_dispatch` (PostgreSQL `SKIP LOCKED`) and `recover_stale_leases`.
+- Add per-service circuit breakers and bulkheads; consider parallel DAG execution for independent branches (e.g., P04 and P05).
+- Switch startup schema management from `Base.metadata.create_all` to explicit Alembic migration checks.
 
-## 5. Next Three Milestones
-1. **Close P0 security blockers:** Add inbound auth on `/api/v1/evaluations*`, lock down CORS, eliminate `prod_secret_token_123` fallback, and harden `Dockerfile` (non-root + lockfile).
-2. **Automate full 6-service Docker Compose smoke test in CI** (after fixing P02 healthcheck and confirming P01–P06 images build).
-3. **Add shared versioned contract schema package + unified OTel tracing + platform UI** linking P01–P05 drill-downs.
+### Milestone 3 — Hardening, Live CI & Ecosystem Integration (P2)
+- Harden `Dockerfile` (multi-stage, pinned base digest, non-root user, hash-locked requirements).
+- Add CI jobs with a PostgreSQL 15 service container running `tests/postgres/` and a multi-service Compose smoke test across P01–P06.
+- Extract shared versioned contract schemas (`shared_evidence`, P01–P05 DTOs) into an installable package to remove duplicated Pydantic models across repos.
+- Add OpenTelemetry tracing, Prometheus metrics, rate limiting, and TLS/OIDC auth options for external access.
+- Build a lightweight unified platform UI linking P01–P05 drill-downs.
+- Review `Hardiik12/evalforge-orchestrator` visibility and CI permissions (currently `public`).

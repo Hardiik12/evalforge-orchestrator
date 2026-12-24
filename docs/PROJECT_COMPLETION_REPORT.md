@@ -2,28 +2,43 @@
 
 **Date:** 2026-12-25  
 **Service:** `evalforge-orchestrator` (`P06`, port `8008`)  
-**Role:** Central DAG/workflow orchestration, idempotency, durable dispatch, and 5-dimension quality profiling  
-**Maturity Classification:** **Functional backend prototype — CRITICAL inbound auth gap blocks production exposure**
+**Role:** Central workflow orchestration, idempotency, durable dispatch schema, and decoupled 5-dimension quality profiling  
+**Maturity Classification:** **Functional backend prototype** (NOT production-ready)
 
 ## 1. Verified Capabilities & Stack
-- FastAPI async service (`aiosqlite`/`asyncpg`), 3 Alembic migrations (`001`–`003` including durable dispatch and PostgreSQL immutability triggers).
-- Orchestrates P01–P05 via HTTPX clients (`app/clients/p01_client.py`..`p05_client.py`, plus `p05_mock_client.py`), preserving decoupled 5-dimension scoring with explicit measurement statuses (`MEASURED`, `SIMULATED`, `INSUFFICIENT_EVIDENCE`, `EXECUTION_FAILED`, `NOT_APPLICABLE`, `NOT_EXECUTED`).
-- Supports `Idempotency-Key` replay/conflict protection, durable dispatch records, cooperative cancellation, and per-service outbound token overrides (`P01_SERVICE_TOKEN`..`P05_SERVICE_TOKEN`).
+- FastAPI async service (`aiosqlite`/`asyncpg`), 7 ORM tables, 3 Alembic migrations (`001`–`003_pg_immutability_triggers`).
+- Inbound authentication enforced across `/api/v1/evaluations*` (`X-EvalForge-Service-Token` or `Authorization: Bearer`, constant-time verification, dual-header conflict rejection, fail-closed `500` when blank). `/health`, `/api/v1/health`, and `/api/v1/ready` remain public; readiness DB errors are sanitized.
+- Outbound clients for P01–P05 (`app/clients/p01_client.py`..`p05_client.py`, plus `p05_mock_client.py`) with per-service token overrides (`P01_SERVICE_TOKEN`..`P05_SERVICE_TOKEN`), selective retries, and `OUTCOME_UNKNOWN` handling on non-retryable `ReadTimeout`.
+- Production config validator rejects placeholder tokens (including `prod_secret_token_123` and `changeme`) and tokens shorter than 16 characters; `docker-compose.yml` requires explicit `SERVICE_SECRET_TOKEN` and `POSTGRES_PASSWORD`.
+- Configurable `CORS_ALLOWED_ORIGINS` (disables `allow_credentials` if `*` is present).
+- Decoupled 5-dimension `MultiDimensionalQualityProfile` with explicit measurement statuses (`MEASURED`, `SIMULATED`, `INSUFFICIENT_EVIDENCE`, `EXECUTION_FAILED`, `NOT_APPLICABLE`, `NOT_EXECUTED`). Missing P02/P05 metrics are now withheld as `INSUFFICIENT_EVIDENCE` (`null`) instead of defaulting to `1.0`.
 
-## 2. QA Results (2026-12-25)
-- **Ruff (`app tests`):** `All checks passed!` (fixed `18` `I001`/`F401` issues in `tests/unit/test_clients.py` and `tests/unit/test_phase_5_5c_metric_and_provenance_contract.py`).
-- **Pytest:** `116 passed, 35 skipped in 19.65s` (`26` live HTTP service tests skipped because P01–P05 were not running; `9` live PostgreSQL tests skipped). Note: `README.md` cited `151` total collected tests (`116 + 35 = 151`).
-- **Dependency check (`pip check`):** `No broken requirements found.`
-- **API smoke:** `GET /health` → `200`, **`GET /api/v1/evaluations` (unauthenticated) → `200` (CRITICAL finding below)**.
-- **Docker:** Not re-run (Docker daemon unavailable on 2026-12-25).
+## 2. QA & Verification Results (2026-12-25)
+- **Ruff (`python -m ruff check app tests`):** `All checks passed!`
+- **Pytest (`python -m pytest tests/ -rs -q`):** `131 passed, 35 skipped in 6.59s` (`26` live HTTP tests skipped because P01–P05 were stopped; `9` live PostgreSQL tests skipped).
+- **Dependency check (`python -m pip check`):** `No broken requirements found.`
+- **Type checks (`mypy`/`pyright`):** Not installed.
+- **Alembic migration (clean SQLite):** `001` → `002` → `003_pg_immutability_triggers (head)`.
+- **In-process API smoke test (clean Alembic SQLite DB):** Public health/ready `200`, unauth `401`, conflicting dual headers `401`, valid token `200`, `POST` `201`, replay `200`, conflict `409`, P05 simulated execute `200 COMPLETED` (`SIMULATED`, `1.0`), `GET /summary` `200` (`INSUFFICIENT_EVIDENCE`, `null`).
+- **Docker:** Daemon unavailable (`~/.docker/run/docker.sock`); image build not tested.
 
-## 3. Critical Security Findings (Verified 2026-12-25)
-1. **Missing inbound authentication:** `app/api/v1/router.py` mounts `/evaluations` with **no inbound auth dependency**. Only outbound tokens (`P01..P05`) are implemented. Do **not** expose port `8008` publicly until inbound auth is enforced.
-2. **Permissive CORS:** `app/main.py` configures `allow_origins=["*"]` with `allow_credentials=True`.
-3. **Insecure compose fallback:** `docker-compose.yml` sets `ENVIRONMENT=production` with `SERVICE_SECRET_TOKEN=${SERVICE_SECRET_TOKEN:-prod_secret_token_123}`, and `prod_secret_token_123` is **not** in `config.py`'s `insecure_defaults` blocklist.
+## 3. Documentation Delivered
+- `README.md` (updated with accurate enums, endpoints, inbound auth, smoke-tested examples, and limitations)
+- `docs/ARCHITECTURE.md`
+- `docs/INTEGRATION_MATRIX.md`
+- `docs/WORKFLOW_EXECUTION_MODEL.md`
+- `docs/RELEASE_AUDIT.md`
+- `docs/PROJECT_COMPLETION_REPORT.md`
+- `docs/DEVELOPMENT_ROADMAP.md`
 
-## 4. Repository Hygiene & Git Status
-- **Added missing `.gitignore`** (excludes `.env*`, `.venv*`, `*.db`/`*.sqlite*`, `storage/`, caches, keys).
-- Added inbound-auth warning comment and per-service token hints to `.env.example`.
-- Added `.github/workflows/ci.yml` (Python 3.11 Ruff + pytest).
-- Initialized local Git repository (`main`); excluded `.env`, `evalforge_orchestrator.db` (`536K`), `storage/`, and `16` historical docs containing `/Users/...` paths.
+## 4. Key Remaining Gaps
+- Historical `GET /api/v1/evaluations/{id}/summary` drops step metrics (`metrics={}`), returning `INSUFFICIENT_EVIDENCE` / `null`.
+- No active background worker process (`claim_next_dispatch` queries `PENDING` while runs insert `NOT_DISPATCHED`).
+- Cooperative cancellation race inside `execute_workflow` and no downstream HTTP cancel fan-out.
+- Random UUID `content_hash` / `mem://` artifact references instead of SHA-256 content-addressed storage.
+- Single-stage root `Dockerfile`, no hash-locked lockfile, no circuit breaker, no OTel/Prometheus, no frontend UI, and no live 6-service E2E or PostgreSQL test execution in this pass.
+
+## 5. Repository Hygiene & Safety
+- Baseline commit `b5b293f` preserved; follow-up commit adds security fixes, tests, and documentation.
+- Zero secrets, zero P02 corpus overlap, zero files >1 MB, zero absolute home-directory paths in tracked files.
+- Live `evalforge_orchestrator.db` (`536K`), `storage/`, `.env`, and `16` legacy untracked Markdown reports remain excluded locally.

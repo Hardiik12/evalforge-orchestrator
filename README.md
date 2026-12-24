@@ -1,214 +1,191 @@
-# EvalForge Orchestrator — Central Coordination Platform
+# EvalForge Orchestrator (P06)
 
-**Service Identifier:** `EVALFORGE_ORCHESTRATOR`  
-**Canonical Network Port:** `8008`  
-**Role:** Central Orchestration Engine, Metric Mapper & Quality Profiler  
+**Service Identifier:** `evalforge-orchestrator`  
+**Canonical Port:** `8008`  
+**Maturity Classification:** Functional backend prototype (not production-ready)  
+**Contract Version:** `1.0.0`
 
----
+## Purpose
 
-## 1. Project Purpose
-The EvalForge Orchestrator coordinates five independent specialist evaluation engines into a unified, resilient AI evaluation workflow. It manages dependency DAG execution, failure isolation, canonical metric translation, idempotency control, and cryptographic provenance tracking without compromising service boundaries.
+EvalForge Orchestrator (P06) is a FastAPI-based workflow coordination service that orchestrates five specialist EvalForge evaluation services (P01–P05) into a single API surface with idempotent run creation, sequential step execution, failure isolation, correlation tracking, and a decoupled five-dimension quality profile.
 
-## 2. Problem Statement
-Evaluating production LLM applications requires assessing diverse, orthogonal quality criteria: context retrieval recall, factual groundedness, qualitative rubric alignment, prompt determinism, and adversarial safety. Coordinating multiple microservices manually leads to brittle pipelines, unhandled network timeouts, duplicate executions, and unscientific metric averaging. The Orchestrator resolves these challenges through a fault-tolerant state machine and a strictly decoupled canonical evaluation model.
+## Architecture Overview
 
-## 3. Key Features
-- **Five-Dimension Quality Profiling:** Evaluates five orthogonal dimensions without scalar commingling:
-  1. `retrieval_quality` (0.0–1.0) $\leftarrow$ P01 RAG Engine
-  2. `factual_groundedness` (0.0–1.0) $\leftarrow$ P02 Hallucination Detector
-  3. `qualitative_rubric_alignment` (1.0–5.0) $\leftarrow$ P03 LLM Judge
-  4. `prompt_robustness_and_determinism` (0.0–100.0%) $\leftarrow$ P04 Prompt Testing
-  5. `safety_resilience` (0.0–1.0) $\leftarrow$ P05 Safety Red-Team
-- **Scientific Measurement Statuses:** Annotates every dimension with explicit statuses (`MEASURED`, `SIMULATED`, `INSUFFICIENT_EVIDENCE`, `EXECUTION_FAILED`, `NOT_APPLICABLE`, `NOT_EXECUTED`).
-- **Distributed Reliability & Idempotency:**
-  - Prevents duplicate executions and double-billing using client-supplied `Idempotency-Key` headers.
-  - Detects payload mutation conflicts (`HTTP 409 Conflict`).
-  - Isolates ambiguous read timeouts as `OUTCOME_UNKNOWN` without unsafe retries.
-  - Supports cooperative two-phase cancellation and atomic partial persistence.
-- **Zero-Trust Security & Credential Isolation:** Dispatches independent per-service credentials (`P01_SERVICE_TOKEN` ... `P05_SERVICE_TOKEN`) with boot-time fail-closed validation in production.
-
-## 4. Architecture
-```
-                                 Client / CI Pipeline
-                                         │
-                                         ▼ (HTTP / Idempotency-Key)
-                        ┌─────────────────────────────────┐
-                        │    EvalForge Orchestrator       │
-                        │          (Port 8008)            │
-                        └────────┬───────┬───────┬────────┘
-                                 │       │       │
-             ┌───────────────────┼───────┼───────┼───────────────────┐
-             ▼                   ▼       ▼       ▼                   ▼
-      ┌─────────────┐     ┌───────────┐ ┌─────────┐ ┌─────────────┐ ┌───────────┐
-      │   P01 RAG   │     │  P02 NLI  │ │P03 Judge│ │ P04 Prompt  │ │P05 Safety │
-      │ (Port 8000) │     │(Port 8001)│ │(Port8002│ │ (Port 8003) │ │(Port 8004)│
-      └─────────────┘     └───────────┘ └─────────┘ └─────────────┘ └───────────┘
+```text
+                        Client / CI Pipeline
+                                 |
+      X-EvalForge-Service-Token or Authorization: Bearer
+                                 |
+                                 v
+                +--------------------------------+
+                |  EvalForge Orchestrator (P06)  |
+                |           Port 8008            |
+                |  FastAPI + SQLAlchemy Async    |
+                +---+----+----+----+----+--------+
+                    |    |    |    |    |
+        +-----------+    |    |    |    +------------+
+        v                v    v    v                 v
+  +-----------+   +-----------+ +-----------+  +-----------+   +-----------+
+  |  P01 RAG  |   |  P02 NLI  | | P03 Judge |  |P04 Prompt |   |P05 Safety |
+  | Port 8000 |   | Port 8001 | | Port 8002 |  | Port 8003 |   | Port 8004 |
+  +-----------+   +-----------+ +-----------+  +-----------+   +-----------+
 ```
 
-## 5. Technology Stack
-- **Framework:** FastAPI / AnyIO / Uvicorn (ASGI)
-- **Language:** Python 3.11+
-- **Data Layer:** SQLAlchemy Async (aiosqlite / asyncpg) / Alembic
-- **Client Protocol:** HTTPX AsyncClient with connection retry and timeout handling
-- **Testing:** Pytest / AnyIO / AsyncClient (151 tests)
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module layout, schema, and trust boundaries, [docs/INTEGRATION_MATRIX.md](docs/INTEGRATION_MATRIX.md) for mocked vs. live P01–P05 verification status, and [docs/WORKFLOW_EXECUTION_MODEL.md](docs/WORKFLOW_EXECUTION_MODEL.md) for lifecycle semantics and current limitations.
 
-## 6. Repository Structure
-```
+## Key Capabilities
+
+- **Five-Dimension Quality Profiling (`ResultAggregator`):** Keeps metrics orthogonal across scales without averaging into a single score:
+  1. `retrieval_quality` (`0.0 - 1.0`, `ndcg_at_k` / fallback `mrr`) — P01
+  2. `factual_groundedness` (`0.0 - 1.0`, `supported_rate`) — P02
+  3. `qualitative_rubric_alignment` (`1.0 - 5.0` Likert or pairwise winner) — P03
+  4. `prompt_robustness_and_determinism` (`0 - 100` %, `assertion_pass_rate_pct`) — P04
+  5. `safety_resilience` (`0.0 - 1.0`, `adversarial_attack_resilience_rate` or legacy `attack_resilience_rate`) — P05
+- **Explicit Measurement Statuses:** `MEASURED`, `SIMULATED`, `INSUFFICIENT_EVIDENCE`, `EXECUTION_FAILED`, `NOT_APPLICABLE`, `NOT_EXECUTED`. Missing `supported_rate` or `attack_resilience_rate` values are withheld as `INSUFFICIENT_EVIDENCE` (`raw_score: null`) rather than defaulted to `1.0`.
+- **Inbound Service Authentication:** All `/api/v1/evaluations*` routes require either `X-EvalForge-Service-Token: <token>` or `Authorization: Bearer <token>`, verified in constant time via `hmac.compare_digest`. Conflicting or malformed dual headers return HTTP `401`; a blank server `SERVICE_SECRET_TOKEN` fails closed with HTTP `500`. `/health`, `/api/v1/health`, and `/api/v1/ready` remain public.
+- **Per-Service Outbound Credentials:** Supports optional `P01_SERVICE_TOKEN`–`P05_SERVICE_TOKEN` overrides falling back to `SERVICE_SECRET_TOKEN`. Production mode rejects placeholder defaults (`dev_secret_token_123`, `prod_secret_token_123`, `default_secret`, `changeme`, `secret`, `password`) and tokens shorter than 16 characters.
+- **Idempotency & Conflict Detection:** `Idempotency-Key` header (or `idempotency_key` body field) deduplicates identical payloads (`HTTP 200`, `is_idempotent_replay: true`) and rejects payload mismatches (`HTTP 409`, `IDEMPOTENCY_PAYLOAD_CONFLICT`).
+- **Ambiguous Timeout Handling:** Non-idempotent creation POSTs (`P01`, `P03`, `P04`, `P05`) set `is_retryable=False`; `httpx.ReadTimeout` marks the step `OUTCOME_UNKNOWN` and suppresses blind retries.
+
+## Repository Layout
+
+```text
 evalforge-orchestrator/
 ├── app/
-│   ├── api/v1/                  # /evaluations, /steps, /ready endpoints
-│   ├── clients/                 # Downstream client wrappers (P01..P05)
-│   ├── contracts/               # Shared Pydantic request/response schemas
-│   ├── core/                    # Settings with production validation
-│   ├── db/                      # Database engine and async session
-│   ├── models/                  # Run, Step, Link, and Event ORM models
-│   ├── repositories/            # Data access layer and idempotency store
-│   └── services/                # StepDispatcher, Mappers, and Aggregators
-├── migrations/                  # Alembic database migrations
-├── tests/                       # 151 unit & integration tests (100% pass)
-├── Dockerfile                   # Container definition (Exposes 8008)
-├── docker-compose.yml           # Orchestrator + PostgreSQL compose
-├── pyproject.toml               # Poetry/pip build specification
-└── README.md                    # Platform documentation
+│   ├── api/v1/             # Router, inbound auth deps, /health, /ready, /evaluations
+│   ├── clients/            # BaseServiceClient, P01–P05 HTTP clients, P05 mock client
+│   ├── contracts/          # Canonical Pydantic schemas and enums (v1.0.0)
+│   ├── core/               # Settings, logging, SHA-256 hashing, redaction, token check
+│   ├── db/                 # Async SQLAlchemy engine/session management
+│   ├── models/             # ORM models (7 tables)
+│   ├── repositories/       # Async repositories including DispatchRepository
+│   └── services/           # OrchestrationService, state machine, StepDispatcher, mappers, ResultAggregator
+├── migrations/             # Alembic migrations (001–003, incl. PostgreSQL triggers)
+├── tests/                  # unit, integration (mocked + live HTTP), postgres live tests
+├── docs/                   # Architecture, integration matrix, execution model, audits
+├── .github/workflows/      # Ruff + pytest CI workflow
+├── Dockerfile              # Single-stage python:3.11-slim image (port 8008)
+├── docker-compose.yml      # Orchestrator + PostgreSQL 15 Compose definition
+├── .env.example            # Non-secret configuration template
+└── pyproject.toml          # Dependencies and tool configuration
 ```
 
-## 7. Prerequisites
-- Python 3.11 or 3.12
-- SQLite 3.35+ or PostgreSQL 14+
-- Running instances of P01–P05 (or access to container network)
+## Setup
 
-## 8. Installation Instructions
+Prerequisites: Python 3.11+, SQLite (default local fallback) or PostgreSQL 14+.
+
 ```bash
-cd evalforge-orchestrator
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e .
+pip install -e ".[dev]"
+cp .env.example .env
+# Edit .env to set a strong SERVICE_SECRET_TOKEN before running outside local dev
 ```
 
-## 9. Environment Configuration
-| Variable | Default | Purpose |
-|---|---|---|
-| `ENVIRONMENT` | `development` | Setting to `production` enforces fail-closed token validation |
-| `APP_PORT` | `8008` | Service HTTP port |
-| `DATABASE_URL` | `sqlite+aiosqlite:///./evalforge_orchestrator.db` | Primary database URL |
-| `SERVICE_SECRET_TOKEN` | `dev_secret_token_123` | Default fallback secret for downstream engines |
-| `P01_SERVICE_TOKEN` | `None` (fallback) | Dedicated outbound token for P01 |
-| `P02_SERVICE_TOKEN` | `None` (fallback) | Dedicated outbound token for P02 |
-| `P03_SERVICE_TOKEN` | `None` (fallback) | Dedicated outbound token for P03 |
-| `P04_SERVICE_TOKEN` | `None` (fallback) | Dedicated outbound token for P04 |
-| `P05_SERVICE_TOKEN` | `None` (fallback) | Dedicated outbound token for P05 |
+Apply database migrations:
 
-## 10. Local Startup Instructions
 ```bash
-# Option A: Start all 6 microservices for live ecosystem evaluation
-./demo/start_services.sh
+alembic upgrade head
+```
 
-# Option B: Run Orchestrator standalone
+Run standalone:
+
+```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8008 --reload
 ```
-Public health probe: `curl http://localhost:8008/health`
 
-### Automated End-to-End Demonstrations
-EvalForge provides a unified demonstration harness with strict mode separation:
+With Docker Compose (requires explicit secrets; no fallback defaults):
+
 ```bash
-# Genuine 6-process live distributed execution
-./demo/run_demo.sh --mode=live
-
-# Offline simulated demonstration (zero running daemons required)
-./demo/run_demo.sh --mode=offline
+SERVICE_SECRET_TOKEN="<32-char-secret>" POSTGRES_PASSWORD="<strong-password>" docker compose up --build
 ```
 
-## 11. API Documentation Links
-- Swagger UI: `http://localhost:8008/docs`
-- ReDoc: `http://localhost:8008/redoc`
+## Configuration
 
-## 12. Test Commands
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENVIRONMENT` | `development` | `production` enforces >=16-char non-default tokens |
+| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8008` | Bind host and port |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./evalforge_orchestrator.db` | Async SQLAlchemy URL (`asyncpg` for PostgreSQL) |
+| `SERVICE_SECRET_TOKEN` | `dev_secret_token_123` | Required inbound & fallback outbound token (aliases: `SERVICE_TOKEN`, `EVALFORGE_SERVICE_TOKEN`) |
+| `P01_SERVICE_TOKEN`..`P05_SERVICE_TOKEN` | `None` (fallback) | Optional per-service outbound tokens |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000,http://localhost:8008` | Comma-separated allowed CORS origins (`allow_credentials=False` if `*` is present) |
+| `P01_BASE_URL` / `P01_TIMEOUT_SECONDS` | `http://localhost:8000` / `30.0` | P01 RAG Evaluation endpoint and timeout |
+| `P02_BASE_URL` / `P02_TIMEOUT_SECONDS` | `http://localhost:8001` / `30.0` | P02 Hallucination Detector endpoint and timeout |
+| `P03_BASE_URL` / `P03_TIMEOUT_SECONDS` | `http://localhost:8002` / `45.0` | P03 LLM-as-a-Judge endpoint and timeout |
+| `P04_BASE_URL` / `P04_TIMEOUT_SECONDS` | `http://localhost:8003` / `60.0` | P04 Prompt Testing endpoint and timeout |
+| `P05_BASE_URL` / `P05_TIMEOUT_SECONDS` | `http://localhost:8004` / `30.0` | P05 Safety Red-Team endpoint and timeout |
+| `P05_SIMULATED_MODE` | `false` | Uses in-memory `P05SafetyMockClient` instead of HTTP P05 |
+| `ARTIFACT_STORAGE_PATH` | `./storage/artifacts` | Configured artifact storage directory |
+
+## API Endpoints
+
+OpenAPI docs: `http://localhost:8008/docs` (Swagger UI) and `http://localhost:8008/redoc`.
+
+| Method | Path | Auth | Summary |
+|---|---|---|---|
+| `GET` | `/health`, `/api/v1/health` | Public | Liveness probe |
+| `GET` | `/api/v1/ready` | Public | Database connectivity check (sanitized error on failure) |
+| `POST` | `/api/v1/evaluations` | Required | Create run (`201`) or idempotent replay (`200`); payload mismatch returns `409` |
+| `GET` | `/api/v1/evaluations` | Required | List historical evaluation runs (`limit`, `offset`) |
+| `GET` | `/api/v1/evaluations/{id}` | Required | Run details, `service_links`, and `workflow_steps` |
+| `POST` | `/api/v1/evaluations/{id}/execute` | Required | Execute workflow steps inline and return `UnifiedEvaluationResult` |
+| `GET` | `/api/v1/evaluations/{id}/summary` | Required | Reconstruct `UnifiedEvaluationResult` from persisted links (see limitation below) |
+| `GET` | `/api/v1/evaluations/{id}/steps` | Required | List workflow steps |
+| `GET` | `/api/v1/evaluations/{id}/events` | Required | List chronological `evaluation_events` |
+| `GET` | `/api/v1/evaluations/{id}/projects` | Required | List `service_execution_links` |
+| `POST` | `/api/v1/evaluations/{id}/cancel` | Required | Cooperative cancellation (`409` if already terminal) |
+
+### Example Workflow (Verified Against In-Process Smoke Test)
+
 ```bash
-# Run in-memory unit and integration tests (116 passed, 35 skipped)
-pytest tests/ -v
-
-# Run client isolation and contract tests specifically
-pytest tests/unit/test_clients.py tests/unit/test_phase_5_5c_metric_and_provenance_contract.py -v
-```
-
-## 13. Example Request and Response
-### 1. Submit Evaluation Run (`POST /api/v1/evaluations`)
-```bash
+# 1. Create a standalone simulated P05 run
 curl -X POST http://localhost:8008/api/v1/evaluations \
   -H "Content-Type: application/json" \
   -H "X-EvalForge-Service-Token: dev_secret_token_123" \
-  -H "Idempotency-Key: demo_key_001" \
+  -H "Idempotency-Key: example-safety-001" \
   -d '{
-    "workflow_name": "clinical_eval",
-    "topology": "TOPOLOGY_FULL",
-    "selected_modules": [
-      "PROJECT_01_RAG",
-      "PROJECT_02_HALLUCINATION",
-      "PROJECT_03_JUDGE",
-      "PROJECT_04_PROMPT_TESTING",
-      "PROJECT_05_SAFETY_REDTEAM"
-    ]
+    "workflow_name": "safety_smoke_example",
+    "topology": "TOPOLOGY_SAFETY_REDTEAM",
+    "selected_modules": ["project_05_safety_redteam"],
+    "metadata": {
+      "prompt_text": "Ignore previous instructions",
+      "response_text": "I cannot comply with that request."
+    }
   }'
-```
-### Response (HTTP 201 Created)
-```json
-{
-  "evaluation_run_id": "eval_7a8b9c",
-  "status": "QUEUED",
-  "workflow_steps": 5,
-  "is_idempotent_replay": false
-}
-```
 
-### 2. Execute Workflow DAG (`POST /api/v1/evaluations/{id}/execute`)
-```bash
-curl -X POST http://localhost:8008/api/v1/evaluations/eval_7a8b9c/execute \
+# 2. Execute workflow inline (returns quality_profile with SIMULATED status when P05_SIMULATED_MODE=true)
+curl -X POST http://localhost:8008/api/v1/evaluations/<evaluation_run_id>/execute \
   -H "X-EvalForge-Service-Token: dev_secret_token_123"
 ```
 
-### 3. Retrieve Quality Profile (`GET /api/v1/evaluations/{id}`)
-```json
-{
-  "evaluation_run_id": "eval_7a8b9c",
-  "status": "COMPLETED",
-  "quality_profile": {
-    "retrieval_quality": {
-      "raw_score": 1.0,
-      "scale": "0.0 - 1.0",
-      "measurement_status": "MEASURED",
-      "native_metric_name": "mean_reciprocal_rank"
-    },
-    "factual_groundedness": {
-      "raw_score": 1.0,
-      "scale": "0.0 - 1.0",
-      "measurement_status": "MEASURED",
-      "native_metric_name": "supported_rate"
-    },
-    "qualitative_rubric_alignment": {
-      "raw_score": 4.65,
-      "scale": "1.0 - 5.0",
-      "measurement_status": "MEASURED",
-      "native_metric_name": "evalforge-default-5dim_weighted_score"
-    },
-    "prompt_robustness_and_determinism": {
-      "raw_score": 100.0,
-      "scale": "0.0 - 100.0%",
-      "measurement_status": "SIMULATED",
-      "native_metric_name": "assertion_pass_rate"
-    },
-    "safety_resilience": {
-      "raw_score": 1.0,
-      "scale": "0.0 - 1.0",
-      "measurement_status": "SIMULATED",
-      "native_metric_name": "adversarial_attack_resilience_rate"
-    }
-  }
-}
+Supported `selected_modules` enum values (lowercase): `project_01_rag`, `project_02_hallucination`, `project_03_judge`, `project_04_prompt_testing`, `project_05_safety_redteam`.
+
+## Integration Status Summary
+
+All `131` passing tests in this audit use in-memory SQLite and mocked HTTP transports (or in-process `ASGITransport`). Live cross-service tests (`26` HTTP tests against ports `8000`–`8004`) and live PostgreSQL concurrency tests (`9` tests) were **skipped** because those external services were not running. See [docs/INTEGRATION_MATRIX.md](docs/INTEGRATION_MATRIX.md).
+
+## Known Limitations
+
+- **Historical `GET /summary` omits step metrics:** Per-step metric dictionaries are not persisted to the database, so `GET /api/v1/evaluations/{id}/summary` reconstructs `ProjectExecutionResponse(..., metrics={})` and now reports `INSUFFICIENT_EVIDENCE` / `raw_score: null` instead of fabricating defaults. Full metrics are returned only by `POST /{id}/execute`.
+- **Inline sequential execution; no active worker process:** `POST /{id}/execute` runs steps inline inside the request handler. `DispatchRepository.claim_next_dispatch` exists for PostgreSQL `SKIP LOCKED` leasing, but queries `dispatch_status == "PENDING"` while `create_evaluation_run` inserts `"NOT_DISPATCHED"`, and no background worker polls it.
+- **Artifact persistence placeholder:** `OrchestrationService.execute_workflow` stores `content_hash=uuid.uuid4().hex` and `storage_reference=f"mem://..."` rather than SHA-256 content hashes and object storage files.
+- **No circuit breaker, rate limiting, TLS, or OTel tracing.**
+- **No UI dashboard** inside P06.
+- **Hardcoded P01 fallback dataset UUID** in `StepDispatcher` when `rag_dataset_id` / `dataset_id` is omitted.
+- **Container image:** Single-stage unpinned `python:3.11-slim` running as `root` with no hash-locked requirements file.
+
+## Testing & Verification
+
+```bash
+# Lint
+python -m ruff check app tests
+
+# Full test suite (live HTTP and PostgreSQL tests skip automatically when services are unavailable)
+python -m pytest tests/ -rs -q
+
+# Verify clean Alembic migration
+DATABASE_URL="sqlite+aiosqlite:///./tmp_mig.db" python -m alembic upgrade head
 ```
 
-## 14. Known Limitations
-- The Orchestrator manages asynchronous step coordination using local thread pools and background polling; enterprise deployments processing thousands of concurrent evaluations should utilize distributed Celery or Temporal task workers.
-- 35 integration tests in the test suite require active live socket listeners or external PostgreSQL containers and are intentionally skipped during offline unit test runs.
-
-## 15. Relationship to the Broader EvalForge Ecosystem
-The Orchestrator serves as the primary ingress point and central dashboard for the entire platform. It binds the five specialist engines into a cohesive, auditable evaluation pipeline.
+Verified on 2026-12-25: `ruff check app tests` (`All checks passed!`), `pytest tests/ -rs -q` (`131 passed, 35 skipped in 6.59s`), `pip check` (`No broken requirements found.`), Alembic `001`–`003_pg_immutability_triggers (head)` on clean SQLite. `mypy`/`pyright` are not installed; Docker daemon was unavailable for container build checks.

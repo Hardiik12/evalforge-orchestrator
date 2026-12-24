@@ -18,14 +18,14 @@ services:
     environment:
       - ENVIRONMENT=production
       - APP_PORT=8008
-      - DATABASE_URL=postgresql+asyncpg://evalforge:evalforge@postgres:5432/evalforge_orchestrator
+      - DATABASE_URL=postgresql+asyncpg://evalforge:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/evalforge_orchestrator
       - P01_BASE_URL=http://p01-rag:8000
       - P02_BASE_URL=http://p02-hallucination:8001
       - P03_BASE_URL=http://p03-judge:8002
       - P04_BASE_URL=http://p04-prompt-testing:8003
       - P05_BASE_URL=http://p05-safety:8004
       - P05_SIMULATED_MODE=true
-      - SERVICE_SECRET_TOKEN=${SERVICE_SECRET_TOKEN:-prod_secret_token_123}
+      - SERVICE_SECRET_TOKEN=${SERVICE_SECRET_TOKEN:?SERVICE_SECRET_TOKEN must be set}
     depends_on:
       postgres:
         condition: service_healthy
@@ -36,7 +36,7 @@ services:
     image: postgres:15-alpine
     environment:
       - POSTGRES_USER=evalforge
-      - POSTGRES_PASSWORD=evalforge
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       - POSTGRES_DB=evalforge_orchestrator
     volumes:
       - postgres_data:/var/lib/postgresql/data

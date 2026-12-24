@@ -43,7 +43,7 @@ class P05SafetyRedTeamClient(BaseServiceClient):
             timeout_seconds if timeout_seconds is not None else settings.P05_TIMEOUT_SECONDS
         )
         resolved_token = (
-            service_token if service_token is not None else settings.SERVICE_SECRET_TOKEN
+            service_token if service_token is not None else settings.p05_token
         )
         super().__init__(
             base_url=base_url,
