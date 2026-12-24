@@ -1,0 +1,52 @@
+version: '3.8'
+
+networks:
+  evalforge-net:
+    driver: bridge
+
+volumes:
+  orchestrator_data:
+  postgres_data:
+
+services:
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8008:8008"
+    environment:
+      - ENVIRONMENT=production
+      - APP_PORT=8008
+      - DATABASE_URL=postgresql+asyncpg://evalforge:evalforge@postgres:5432/evalforge_orchestrator
+      - P01_BASE_URL=http://p01-rag:8000
+      - P02_BASE_URL=http://p02-hallucination:8001
+      - P03_BASE_URL=http://p03-judge:8002
+      - P04_BASE_URL=http://p04-prompt-testing:8003
+      - P05_BASE_URL=http://p05-safety:8004
+      - P05_SIMULATED_MODE=true
+      - SERVICE_SECRET_TOKEN=${SERVICE_SECRET_TOKEN:-prod_secret_token_123}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - evalforge-net
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_USER=evalforge
+      - POSTGRES_PASSWORD=evalforge
+      - POSTGRES_DB=evalforge_orchestrator
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U evalforge"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - evalforge-net
+
