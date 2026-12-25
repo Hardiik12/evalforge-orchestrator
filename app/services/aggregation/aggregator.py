@@ -246,16 +246,52 @@ class ResultAggregator:
                         "Judge confidence is model self-reported; not an empirical calibrated probability of correctness."
                     ]
 
+                raw_provider = p03_res.metrics.get("provider")
+                provider_norm = (
+                    raw_provider.strip().lower()
+                    if isinstance(raw_provider, str)
+                    else ""
+                )
+                supported_live_providers = {"openai"}
+
+                if provider_norm == "mock":
+                    p03_measurement_status = MeasurementStatus.SIMULATED
+                    p03_exec_mode = "SIMULATED"
+                    p03_raw_score = raw_val
+                    limits.append(
+                        "Evaluated using P03 mock deterministic judge adapter; not a live LLM evaluation."
+                    )
+                elif provider_norm in supported_live_providers:
+                    if p03_res.is_simulated_cost:
+                        p03_measurement_status = MeasurementStatus.SIMULATED
+                        p03_exec_mode = "SIMULATED"
+                        p03_raw_score = raw_val
+                        limits.append(
+                            "P03 result marked is_simulated_cost=True; classified as SIMULATED rather than MEASURED."
+                        )
+                    else:
+                        p03_measurement_status = MeasurementStatus.MEASURED
+                        p03_exec_mode = "LIVE"
+                        p03_raw_score = raw_val
+                else:
+                    p03_measurement_status = MeasurementStatus.INSUFFICIENT_EVIDENCE
+                    p03_exec_mode = "NONE"
+                    p03_raw_score = None
+                    limits.append(
+                        "P03 judge provider metadata is missing or unrecognized; "
+                        "HTTP success alone cannot classify the result as MEASURED."
+                    )
+
                 p03_dim = DimensionQualityScore(
                     dimension_name="Qualitative Rubric Alignment",
                     source_project=ProjectIdentifier.PROJECT_03_JUDGE,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    raw_score=raw_val,
+                    measurement_status=p03_measurement_status,
+                    raw_score=p03_raw_score,
                     original_scale_and_range=scale_str,
                     direction_of_improvement=DirectionOfImprovement.HIGHER_IS_BETTER,
                     metric_identifier=metric_id,
                     evidence_references=p03_res.evidence_references,
-                    execution_mode="LIVE",
+                    execution_mode=p03_exec_mode,
                     applicability_status="APPLICABLE",
                     limitations=limits,
                 )

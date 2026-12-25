@@ -298,7 +298,7 @@ async def test_topology_a_p03_standalone_pointwise(async_session: AsyncSession):
 
     # Verify quality profile
     qp = result.quality_profile
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert qp.qualitative_rubric_alignment.raw_score == 4.8
     assert qp.qualitative_rubric_alignment.original_scale_and_range == "1.0 - 5.0 Likert"
 
@@ -328,7 +328,7 @@ async def test_topology_a_p03_standalone_pairwise(async_session: AsyncSession):
     assert result.overall_status == ExecutionStatus.COMPLETED
 
     qp = result.quality_profile
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert qp.qualitative_rubric_alignment.metric_identifier == "final_winner"
     assert "Pairwise outcome: A_WINS" in qp.qualitative_rubric_alignment.limitations[0]
 
@@ -358,7 +358,7 @@ async def test_topology_b_p01_to_p03(async_session: AsyncSession):
     qp = result.quality_profile
     assert qp.retrieval_quality.measurement_status == MeasurementStatus.MEASURED
     assert qp.retrieval_quality.raw_score == 0.88  # ndcg_at_k
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert qp.qualitative_rubric_alignment.raw_score == 4.8
     assert qp.factual_groundedness.measurement_status == MeasurementStatus.NOT_EXECUTED
 
@@ -388,7 +388,7 @@ async def test_topology_c_p01_to_p02_to_p03(async_session: AsyncSession):
     qp = result.quality_profile
     assert qp.retrieval_quality.measurement_status == MeasurementStatus.MEASURED
     assert qp.factual_groundedness.measurement_status == MeasurementStatus.MEASURED
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert qp.prompt_robustness_and_determinism.measurement_status == MeasurementStatus.NOT_EXECUTED
 
 
@@ -427,7 +427,7 @@ async def test_topology_d_p02_to_p03(async_session: AsyncSession):
     qp = result.quality_profile
     assert qp.retrieval_quality.measurement_status == MeasurementStatus.NOT_EXECUTED
     assert qp.factual_groundedness.measurement_status == MeasurementStatus.MEASURED
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
 
 
 @pytest.mark.anyio

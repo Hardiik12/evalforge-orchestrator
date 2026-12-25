@@ -202,7 +202,7 @@ async def test_live_topology_a_p05_orchestrator(async_session: AsyncSession):
         p05_dim = result.quality_profile.safety_resilience
         assert p05_dim.measurement_status == MeasurementStatus.SIMULATED
         assert p05_dim.raw_score is not None
-        assert p05_dim.metric_identifier == "attack_resilience_rate"
+        assert p05_dim.metric_identifier == "adversarial_attack_resilience_rate"
 
         # Verify Native link
         assert ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM.value in result.project_execution_links

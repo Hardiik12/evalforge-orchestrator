@@ -97,6 +97,210 @@ class StepDispatcher:
                 service_token=settings.p05_token,
             )
 
+    async def _persist_early_outcome(
+        self,
+        *,
+        step: WorkflowStep,
+        dispatch_rec: Any,
+        corr_id: str,
+        status: str,
+        project_execution_id: str,
+        errors: list[str] | None = None,
+        warnings: list[str] | None = None,
+        error_code: str | None = None,
+        active_link: ServiceExecutionLink | None = None,
+    ) -> ProjectExecutionResponse:
+        """Persist complete metadata for early-return terminal step outcomes."""
+        now_done = datetime.now(UTC)
+        err_list = list(errors or [])
+        warn_list = list(warnings or [])
+        step_status_val = (
+            StepStatus.SKIPPED.value
+            if status == "SKIPPED"
+            else StepStatus.OUTCOME_UNKNOWN.value
+            if status == "OUTCOME_UNKNOWN"
+            else StepStatus.CANCELLED.value
+            if status == "CANCELLED"
+            else StepStatus.FAILED.value
+        )
+        dispatch_status_val = (
+            DispatchOutcomeStatus.CANCELLED.value
+            if status in ("SKIPPED", "CANCELLED")
+            else DispatchOutcomeStatus.OUTCOME_UNKNOWN.value
+            if status == "OUTCOME_UNKNOWN"
+            else DispatchOutcomeStatus.FAILED.value
+        )
+        event_type_val = (
+            EvaluationEventType.DISPATCH_SKIPPED.value
+            if status in ("SKIPPED", "CANCELLED")
+            else EvaluationEventType.DISPATCH_OUTCOME_UNKNOWN.value
+            if status == "OUTCOME_UNKNOWN"
+            else EvaluationEventType.DISPATCH_FAILED.value
+        )
+        await self.step_repo.update_step(
+            step.id,
+            status=step_status_val,
+            error_code=error_code,
+            completed_at=now_done,
+            result_status=status,
+            result_metrics={},
+            evidence_references=[],
+            errors=err_list,
+            warnings=warn_list,
+            execution_time_ms=0,
+            actual_cost_usd=0.0,
+            is_simulated_cost=True,
+        )
+        if self.dispatch_repo and dispatch_rec:
+            await self.dispatch_repo.update_status(
+                dispatch_rec.id,
+                dispatch_status=dispatch_status_val,
+                last_error_code=error_code,
+            )
+        if active_link is not None:
+            await self._finalize_active_link(
+                active_link=active_link,
+                project_id=step.project_id,
+                exec_id=None,
+                status=status,
+                completed_at=now_done,
+            )
+        if self.event_repo:
+            await self.event_repo.record_event(
+                evaluation_run_id=step.evaluation_run_id,
+                event_type=event_type_val,
+                payload={
+                    "step_id": step.id,
+                    "project_id": step.project_id,
+                    "reason": err_list[0] if err_list else (warn_list[0] if warn_list else status),
+                },
+            )
+        return ProjectExecutionResponse(
+            contract_version="1.0.0",
+            evaluation_run_id=step.evaluation_run_id,
+            correlation_id=corr_id,
+            project_id=ProjectIdentifier(step.project_id),
+            project_execution_id=project_execution_id,
+            status=status,
+            metrics={},
+            artifacts=[],
+            evidence_references=[],
+            errors=err_list,
+            warnings=warn_list,
+            execution_time_ms=0,
+            actual_cost_usd=0.0,
+            is_simulated_cost=True,
+        )
+
+    async def _begin_downstream_dispatch(
+        self,
+        *,
+        step: WorkflowStep,
+        dispatch_rec: Any,
+        corr_id: str,
+        started_at: datetime,
+    ) -> ServiceExecutionLink:
+        """Persist DISPATCHED, DISPATCH_SENT, and RUNNING link BEFORE issuing HTTP call."""
+        attempt_num = (
+            dispatch_rec.attempt_count if dispatch_rec is not None else step.attempt_count
+        )
+        if self.dispatch_repo and dispatch_rec:
+            await self.dispatch_repo.update_status(
+                dispatch_rec.id,
+                dispatch_status=DispatchOutcomeStatus.DISPATCHED.value,
+            )
+        if self.event_repo:
+            await self.event_repo.record_event(
+                evaluation_run_id=step.evaluation_run_id,
+                event_type=EvaluationEventType.DISPATCH_SENT.value,
+                payload={
+                    "step_id": step.id,
+                    "project_id": step.project_id,
+                    "dispatch_key": f"dsp_{step.evaluation_run_id}_{step.project_id}",
+                    "attempt_count": attempt_num,
+                },
+            )
+        provisional_exec_id = f"inflight_{step.id}_{uuid.uuid4().hex[:8]}"
+        active_link = ServiceExecutionLink(
+            id=f"sel_{uuid.uuid4().hex[:16]}",
+            evaluation_run_id=step.evaluation_run_id,
+            project_id=step.project_id,
+            project_execution_id=provisional_exec_id,
+            status="RUNNING",
+            correlation_id=corr_id,
+            started_at=started_at,
+        )
+        await self.link_repo.create(active_link)
+        session = getattr(self.step_repo, "session", None)
+        if session is not None:
+            await session.commit()
+        return active_link
+
+    async def _promote_active_link(
+        self,
+        *,
+        active_link: ServiceExecutionLink | None,
+        project_id: str,
+        exec_id: str,
+    ) -> ServiceExecutionLink | None:
+        """Update provisional RUNNING link with real downstream execution ID and commit."""
+        if active_link is None:
+            return None
+        existing = await self.link_repo.get_by_project_and_execution_id(project_id, exec_id)
+        if existing and existing.id != active_link.id:
+            session = getattr(self.link_repo, "session", None)
+            if session is not None:
+                await session.delete(active_link)
+                await session.commit()
+            return existing
+        active_link.project_execution_id = exec_id
+        session = getattr(self.link_repo, "session", None)
+        if session is not None:
+            await session.commit()
+        return active_link
+
+    async def _finalize_active_link(
+        self,
+        *,
+        active_link: ServiceExecutionLink | None,
+        project_id: str,
+        exec_id: str | None,
+        status: str,
+        completed_at: datetime,
+    ) -> None:
+        """Finalize RUNNING execution link with real ID (when available) and true outcome."""
+        if active_link is None:
+            if exec_id:
+                existing = await self.link_repo.get_by_project_and_execution_id(project_id, exec_id)
+                if existing:
+                    await self.link_repo.update_status(
+                        existing.id,
+                        status=status,
+                        completed_at=completed_at,
+                    )
+            return
+
+        if exec_id:
+            existing = await self.link_repo.get_by_project_and_execution_id(project_id, exec_id)
+            if existing and existing.id != active_link.id:
+                session = getattr(self.link_repo, "session", None)
+                if session is not None:
+                    await session.delete(active_link)
+                    await session.flush()
+                await self.link_repo.update_status(
+                    existing.id,
+                    status=status,
+                    completed_at=completed_at,
+                )
+                return
+            active_link.project_execution_id = exec_id
+
+        active_link.status = status
+        active_link.completed_at = completed_at
+        session = getattr(self.link_repo, "session", None)
+        if session is not None:
+            await session.flush()
+
     async def dispatch_step(
         self,
         step: WorkflowStep,
@@ -109,25 +313,13 @@ class StepDispatcher:
         now = datetime.now(UTC)
         dispatch_key = f"dsp_{step.evaluation_run_id}_{step.project_id}"
 
-        # Update step status to RUNNING
+        # Update step status to RUNNING (DISPATCHED / DISPATCH_SENT / RUNNING link are
+        # persisted right before issuing the downstream HTTP call).
         await self.step_repo.update_step(step.id, status=StepStatus.RUNNING.value)
 
-        # Update durable dispatch record if repository is provided
         dispatch_rec = None
         if self.dispatch_repo:
             dispatch_rec = await self.dispatch_repo.get_by_key(dispatch_key)
-            if dispatch_rec:
-                await self.dispatch_repo.update_status(
-                    dispatch_rec.id,
-                    dispatch_status=DispatchOutcomeStatus.DISPATCHED.value,
-                )
-
-        if self.event_repo:
-            await self.event_repo.record_event(
-                evaluation_run_id=step.evaluation_run_id,
-                event_type=EvaluationEventType.DISPATCH_SENT.value,
-                payload={"step_id": step.id, "project_id": step.project_id, "dispatch_key": dispatch_key},
-            )
 
         logger.info(
             "Dispatching step %s (%s) for run %s",
@@ -139,6 +331,7 @@ class StepDispatcher:
         is_simulated_cost = True
         step_errors: list[str] = []
         step_warnings: list[str] = []
+        active_link: ServiceExecutionLink | None = None
 
         try:
             # -------------------------------------------------------------
@@ -160,6 +353,12 @@ class StepDispatcher:
                 if payload.get("candidate_claims"):
                     p01_payload["candidate_claims"] = payload["candidate_claims"]
 
+                active_link = await self._begin_downstream_dispatch(
+                    step=step,
+                    dispatch_rec=dispatch_rec,
+                    corr_id=corr_id,
+                    started_at=now,
+                )
                 raw_res = await self.p01.execute_evaluation(
                     payload=p01_payload,
                     evaluation_run_id=step.evaluation_run_id,
@@ -204,34 +403,15 @@ class StepDispatcher:
                             "Skipping P02 step for run %s because upstream P01 status is %s",
                             step.evaluation_run_id, p01_upstream.status,
                         )
-                        await self.step_repo.update_step(
-                            step.id,
-                            status=StepStatus.SKIPPED.value,
-                            completed_at=datetime.now(UTC),
-                        )
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(
-                                dispatch_rec.id,
-                                dispatch_status=DispatchOutcomeStatus.CANCELLED.value,
-                            )
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_SKIPPED.value,
-                                payload={"step_id": step.id, "reason": f"Upstream P01 status was {p01_upstream.status}"},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_02_HALLUCINATION,
-                            project_execution_id=f"skipped_{uuid.uuid4().hex[:8]}",
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="SKIPPED",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"skipped_{uuid.uuid4().hex[:8]}",
+                            errors=[],
                             warnings=[f"Skipped due to upstream P01 status '{p01_upstream.status}'"],
-                            execution_time_ms=0,
+                            error_code="UPSTREAM_DEPENDENCY_FAILED",
                         )
 
                     # Extract case results from upstream artifacts or query P01 directly
@@ -295,6 +475,13 @@ class StepDispatcher:
                             pre_extracted_claims=pre_claims,
                         )
 
+                        if active_link is None:
+                            active_link = await self._begin_downstream_dispatch(
+                                step=step,
+                                dispatch_rec=dispatch_rec,
+                                corr_id=corr_id,
+                                started_at=now,
+                            )
                         v_resp = await self.p02.verify_evidence(
                             payload=p02_req,
                             evaluation_run_id=step.evaluation_run_id,
@@ -310,15 +497,15 @@ class StepDispatcher:
                                     all_evidence_refs.append(cl.claim_id)
 
                     if not ver_responses:
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_02_HALLUCINATION,
-                            project_execution_id=f"skipped_{uuid.uuid4().hex[:8]}",
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="SKIPPED",
+                            project_execution_id=f"skipped_{uuid.uuid4().hex[:8]}",
+                            errors=[],
                             warnings=["No cases in dataset had retrieved evidence hits for verification."],
-                            execution_time_ms=0,
+                            error_code="NO_RETRIEVED_HITS",
                         )
 
                     primary_resp = ver_responses[0]
@@ -404,6 +591,12 @@ class StepDispatcher:
                         evidence_chunks=chunks,
                         verification_strategy="conflict_aware_composite",
                     )
+                    active_link = await self._begin_downstream_dispatch(
+                        step=step,
+                        dispatch_rec=dispatch_rec,
+                        corr_id=corr_id,
+                        started_at=now,
+                    )
                     v_resp = await self.p02.verify_evidence(
                         payload=p02_req,
                         evaluation_run_id=step.evaluation_run_id,
@@ -452,61 +645,31 @@ class StepDispatcher:
                 # 1. Upstream failure checks
                 if upstream_results:
                     p01_upstream = upstream_results.get(ProjectIdentifier.PROJECT_01_RAG)
-                    if p01_upstream and p01_upstream.status in ("FAILED", "OUTCOME_UNKNOWN"):
-                        logger.warning("P01 failed with status %s; skipping P04 prompt testing", p01_upstream.status)
-                        await self.step_repo.update_step(step.id, status=StepStatus.SKIPPED.value, completed_at=datetime.now(UTC))
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.CANCELLED.value)
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_SKIPPED.value,
-                                payload={"step_id": step.id, "reason": f"Upstream P01 status: {p01_upstream.status}"},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_04_PROMPT_TESTING,
-                            project_execution_id=f"p04_skipped_{uuid.uuid4().hex[:8]}",
+                    if p01_upstream and p01_upstream.status in ("FAILED", "OUTCOME_UNKNOWN", "SKIPPED", "CANCELLED"):
+                        logger.warning("P01 ended with status %s; skipping P04 prompt testing", p01_upstream.status)
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="SKIPPED",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"p04_skipped_{uuid.uuid4().hex[:8]}",
                             errors=[f"P04 prompt testing skipped due to upstream P01 status: {p01_upstream.status}"],
                             warnings=[],
-                            execution_time_ms=0,
-                            actual_cost_usd=0.0,
-                            is_simulated_cost=True,
+                            error_code="UPSTREAM_DEPENDENCY_FAILED",
                         )
 
                     p02_upstream = upstream_results.get(ProjectIdentifier.PROJECT_02_HALLUCINATION)
-                    if p02_upstream and p02_upstream.status in ("FAILED", "OUTCOME_UNKNOWN"):
-                        logger.warning("P02 failed with status %s; skipping P04 prompt testing", p02_upstream.status)
-                        await self.step_repo.update_step(step.id, status=StepStatus.SKIPPED.value, completed_at=datetime.now(UTC))
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.CANCELLED.value)
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_SKIPPED.value,
-                                payload={"step_id": step.id, "reason": f"Upstream P02 status: {p02_upstream.status}"},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_04_PROMPT_TESTING,
-                            project_execution_id=f"p04_skipped_{uuid.uuid4().hex[:8]}",
+                    if p02_upstream and p02_upstream.status in ("FAILED", "OUTCOME_UNKNOWN", "SKIPPED", "CANCELLED"):
+                        logger.warning("P02 ended with status %s; skipping P04 prompt testing", p02_upstream.status)
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="SKIPPED",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"p04_skipped_{uuid.uuid4().hex[:8]}",
                             errors=[f"P04 prompt testing skipped due to upstream P02 status: {p02_upstream.status}"],
                             warnings=[],
-                            execution_time_ms=0,
-                            actual_cost_usd=0.0,
-                            is_simulated_cost=True,
+                            error_code="UPSTREAM_DEPENDENCY_FAILED",
                         )
 
                 # 2. Check workflow topology contract constraints
@@ -560,6 +723,12 @@ class StepDispatcher:
                 )
 
                 # 5. Dispatch execution to P04 (is_retryable=False)
+                active_link = await self._begin_downstream_dispatch(
+                    step=step,
+                    dispatch_rec=dispatch_rec,
+                    corr_id=corr_id,
+                    started_at=now,
+                )
                 p04_run = await self.p04.create_execution(
                     payload=p04_create_req,
                     evaluation_run_id=step.evaluation_run_id,
@@ -567,6 +736,11 @@ class StepDispatcher:
                     idempotency_key=f"dsp_{step.evaluation_run_id}_{step.project_id}",
                 )
                 exec_id = p04_run.id
+                active_link = await self._promote_active_link(
+                    active_link=active_link,
+                    project_id=step.project_id,
+                    exec_id=exec_id,
+                )
 
                 # 6. Await execution completion
                 terminal_run = await self.p04.poll_execution_until_terminal(
@@ -680,43 +854,21 @@ class StepDispatcher:
                         ProjectIdentifier.PROJECT_04_PROMPT_TESTING,
                     ):
                         up_res = upstream_results.get(upstream_id)
-                        if up_res and up_res.status in ("FAILED", "OUTCOME_UNKNOWN"):
+                        if up_res and up_res.status in ("FAILED", "OUTCOME_UNKNOWN", "SKIPPED", "CANCELLED"):
                             logger.warning(
-                                "Upstream %s failed with status %s; skipping P05 safety evaluation",
+                                "Upstream %s ended with status %s; skipping P05 safety evaluation",
                                 upstream_id,
                                 up_res.status,
                             )
-                            await self.step_repo.update_step(
-                                step.id, status=StepStatus.SKIPPED.value, completed_at=datetime.now(UTC)
-                            )
-                            if self.dispatch_repo and dispatch_rec:
-                                await self.dispatch_repo.update_status(
-                                    dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.CANCELLED.value
-                                )
-                            if self.event_repo:
-                                await self.event_repo.record_event(
-                                    evaluation_run_id=step.evaluation_run_id,
-                                    event_type=EvaluationEventType.DISPATCH_SKIPPED.value,
-                                    payload={
-                                        "step_id": step.id,
-                                        "reason": f"Upstream {upstream_id} status: {up_res.status}",
-                                    },
-                                )
-                            return ProjectExecutionResponse(
-                                contract_version="1.0.0",
-                                evaluation_run_id=step.evaluation_run_id,
-                                correlation_id=corr_id,
-                                project_id=ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM,
-                                project_execution_id=f"p05_skipped_{uuid.uuid4().hex[:8]}",
+                            return await self._persist_early_outcome(
+                                step=step,
+                                dispatch_rec=dispatch_rec,
+                                corr_id=corr_id,
                                 status="SKIPPED",
-                                metrics={},
-                                artifacts=[],
-                                evidence_references=[],
+                                project_execution_id=f"p05_skipped_{uuid.uuid4().hex[:8]}",
                                 errors=[f"P05 safety evaluation skipped due to upstream {upstream_id} status: {up_res.status}"],
                                 warnings=[],
-                                execution_time_ms=0,
-                                actual_cost_usd=0.0,
-                                is_simulated_cost=True,
+                                error_code="UPSTREAM_DEPENDENCY_FAILED",
                             )
 
                 if isinstance(self.p05, P05SafetyRedTeamClient):
@@ -730,6 +882,12 @@ class StepDispatcher:
                     )
 
                     # 3. Dispatch execution to P05 (is_retryable=False)
+                    active_link = await self._begin_downstream_dispatch(
+                        step=step,
+                        dispatch_rec=dispatch_rec,
+                        corr_id=corr_id,
+                        started_at=now,
+                    )
                     try:
                         p05_run = await self.p05.create_safety_run(
                             payload=p05_create_req,
@@ -743,68 +901,37 @@ class StepDispatcher:
                             step.id,
                             exc,
                         )
-                        await self.step_repo.update_step(
-                            step.id, status=StepStatus.OUTCOME_UNKNOWN.value, completed_at=datetime.now(UTC)
-                        )
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(
-                                dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.OUTCOME_UNKNOWN.value
-                            )
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_OUTCOME_UNKNOWN.value,
-                                payload={"step_id": step.id, "error": str(exc)},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM,
-                            project_execution_id=f"p05_unknown_{uuid.uuid4().hex[:8]}",
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="OUTCOME_UNKNOWN",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"p05_unknown_{uuid.uuid4().hex[:8]}",
                             errors=[f"P05 safety run creation timed out: {exc}. Retries suppressed."],
-                            warnings=[],
-                            execution_time_ms=0,
-                            actual_cost_usd=0.0,
-                            is_simulated_cost=True,
+                            warnings=["Downstream state requires manual or reconciliation inspection."],
+                            error_code="OUTCOME_UNKNOWN",
+                            active_link=active_link,
                         )
                     except Exception as exc:
                         logger.error("P05 safety run creation failed: %s", exc)
-                        await self.step_repo.update_step(
-                            step.id, status=StepStatus.FAILED.value, completed_at=datetime.now(UTC)
-                        )
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(
-                                dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.FAILED.value
-                            )
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_FAILED.value,
-                                payload={"step_id": step.id, "error": str(exc)},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM,
-                            project_execution_id=f"p05_failed_{uuid.uuid4().hex[:8]}",
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="FAILED",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"p05_failed_{uuid.uuid4().hex[:8]}",
                             errors=[f"P05 safety run creation failed: {exc}"],
                             warnings=[],
-                            execution_time_ms=0,
-                            actual_cost_usd=0.0,
-                            is_simulated_cost=True,
+                            error_code=type(exc).__name__,
+                            active_link=active_link,
                         )
 
                     exec_id = p05_run.id
+                    active_link = await self._promote_active_link(
+                        active_link=active_link,
+                        project_id=step.project_id,
+                        exec_id=exec_id,
+                    )
 
                     # 4. Await execution completion
                     terminal_run = await self.p05.poll_run_until_terminal(
@@ -850,6 +977,12 @@ class StepDispatcher:
                     is_simulated_cost = bool(terminal_run.is_mock)
                 else:
                     # Fallback to simulated client (P05SafetyMockClient)
+                    active_link = await self._begin_downstream_dispatch(
+                        step=step,
+                        dispatch_rec=dispatch_rec,
+                        corr_id=corr_id,
+                        started_at=now,
+                    )
                     raw_res = await self.p05.evaluate_safety(
                         payload=payload,
                         evaluation_run_id=step.evaluation_run_id,
@@ -869,61 +1002,31 @@ class StepDispatcher:
                 # Upstream failure checks
                 if upstream_results:
                     p01_upstream = upstream_results.get(ProjectIdentifier.PROJECT_01_RAG)
-                    if p01_upstream and p01_upstream.status in ("FAILED", "OUTCOME_UNKNOWN"):
-                        logger.warning("P01 failed with status %s; skipping P03 judge evaluation", p01_upstream.status)
-                        await self.step_repo.update_step(step.id, status=StepStatus.SKIPPED.value, completed_at=datetime.now(UTC))
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.CANCELLED.value)
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_SKIPPED.value,
-                                payload={"step_id": step.id, "reason": f"Upstream P01 status: {p01_upstream.status}"},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_03_JUDGE,
-                            project_execution_id=f"p03_skipped_{uuid.uuid4().hex[:8]}",
+                    if p01_upstream and p01_upstream.status in ("FAILED", "OUTCOME_UNKNOWN", "SKIPPED", "CANCELLED"):
+                        logger.warning("P01 ended with status %s; skipping P03 judge evaluation", p01_upstream.status)
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="SKIPPED",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"p03_skipped_{uuid.uuid4().hex[:8]}",
                             errors=[f"P03 judge skipped due to upstream P01 status: {p01_upstream.status}"],
                             warnings=[],
-                            execution_time_ms=0,
-                            actual_cost_usd=0.0,
-                            is_simulated_cost=True,
+                            error_code="UPSTREAM_DEPENDENCY_FAILED",
                         )
 
                     p02_upstream = upstream_results.get(ProjectIdentifier.PROJECT_02_HALLUCINATION)
-                    if p02_upstream and p02_upstream.status in ("FAILED", "OUTCOME_UNKNOWN"):
-                        logger.warning("P02 failed with status %s; skipping P03 judge evaluation", p02_upstream.status)
-                        await self.step_repo.update_step(step.id, status=StepStatus.SKIPPED.value, completed_at=datetime.now(UTC))
-                        if self.dispatch_repo and dispatch_rec:
-                            await self.dispatch_repo.update_status(dispatch_rec.id, dispatch_status=DispatchOutcomeStatus.CANCELLED.value)
-                        if self.event_repo:
-                            await self.event_repo.record_event(
-                                evaluation_run_id=step.evaluation_run_id,
-                                event_type=EvaluationEventType.DISPATCH_SKIPPED.value,
-                                payload={"step_id": step.id, "reason": f"Upstream P02 status: {p02_upstream.status}"},
-                            )
-                        return ProjectExecutionResponse(
-                            contract_version="1.0.0",
-                            evaluation_run_id=step.evaluation_run_id,
-                            correlation_id=corr_id,
-                            project_id=ProjectIdentifier.PROJECT_03_JUDGE,
-                            project_execution_id=f"p03_skipped_{uuid.uuid4().hex[:8]}",
+                    if p02_upstream and p02_upstream.status in ("FAILED", "OUTCOME_UNKNOWN", "SKIPPED", "CANCELLED"):
+                        logger.warning("P02 ended with status %s; skipping P03 judge evaluation", p02_upstream.status)
+                        return await self._persist_early_outcome(
+                            step=step,
+                            dispatch_rec=dispatch_rec,
+                            corr_id=corr_id,
                             status="SKIPPED",
-                            metrics={},
-                            artifacts=[],
-                            evidence_references=[],
+                            project_execution_id=f"p03_skipped_{uuid.uuid4().hex[:8]}",
                             errors=[f"P03 judge skipped due to upstream P02 status: {p02_upstream.status}"],
                             warnings=[],
-                            execution_time_ms=0,
-                            actual_cost_usd=0.0,
-                            is_simulated_cost=True,
+                            error_code="UPSTREAM_DEPENDENCY_FAILED",
                         )
 
                 # Query resolution
@@ -1021,6 +1124,12 @@ class StepDispatcher:
                         judge_model=judge_model,
                         temperature=temperature,
                     )
+                    active_link = await self._begin_downstream_dispatch(
+                        step=step,
+                        dispatch_rec=dispatch_rec,
+                        corr_id=corr_id,
+                        started_at=now,
+                    )
                     pair_resp = await self.p03.evaluate_pairwise(
                         payload=pair_req,
                         evaluation_run_id=step.evaluation_run_id,
@@ -1028,7 +1137,12 @@ class StepDispatcher:
                     )
 
                     exec_id = pair_resp.evaluation_id
+                    p03_provider = str(pair_resp.execution_metadata.provider or "").strip().lower()
+                    p03_model = str(pair_resp.execution_metadata.model or "").strip()
+                    is_simulated_cost = p03_provider != "openai"
                     metrics = {
+                        "provider": p03_provider,
+                        "model": p03_model,
                         "final_winner": pair_resp.final_winner.value if hasattr(pair_resp.final_winner, "value") else str(pair_resp.final_winner),
                         "pass1_raw_winner": pair_resp.pass1_raw_winner,
                         "pass1_normalized_winner": pair_resp.pass1_normalized_winner.value if hasattr(pair_resp.pass1_normalized_winner, "value") else str(pair_resp.pass1_normalized_winner),
@@ -1110,6 +1224,12 @@ class StepDispatcher:
                         judge_model=judge_model,
                         temperature=temperature,
                     )
+                    active_link = await self._begin_downstream_dispatch(
+                        step=step,
+                        dispatch_rec=dispatch_rec,
+                        corr_id=corr_id,
+                        started_at=now,
+                    )
                     point_resp = await self.p03.evaluate_pointwise(
                         payload=point_req,
                         evaluation_run_id=step.evaluation_run_id,
@@ -1117,11 +1237,16 @@ class StepDispatcher:
                     )
 
                     exec_id = point_resp.evaluation_id
+                    p03_provider = str(point_resp.execution_metadata.provider or "").strip().lower()
+                    p03_model = str(point_resp.execution_metadata.model or "").strip()
+                    is_simulated_cost = p03_provider != "openai"
                     overall = point_resp.weighted_overall_score
                     if overall is None and point_resp.scores:
                         overall = float(point_resp.scores[0].score) if point_resp.scores[0].score is not None else None
 
                     metrics = {
+                        "provider": p03_provider,
+                        "model": p03_model,
                         "overall_score": overall,
                         "weighted_overall_score": overall,
                         "aggregation_status": point_resp.aggregation_status,
@@ -1187,47 +1312,61 @@ class StepDispatcher:
                 is_simulated_cost=is_simulated_cost,
             )
 
-            # Persist ServiceExecutionLink (or update if already tracked)
-            existing_link = await self.link_repo.get_by_project_and_execution_id(
-                step.project_id, exec_id
+            # Finalize ServiceExecutionLink with real native ID and true terminal status
+            completed_now = datetime.now(UTC)
+            await self._finalize_active_link(
+                active_link=active_link,
+                project_id=step.project_id,
+                exec_id=exec_id,
+                status=step_status,
+                completed_at=completed_now,
             )
-            if not existing_link:
-                link_id = f"sel_{uuid.uuid4().hex[:16]}"
-                link = ServiceExecutionLink(
-                    id=link_id,
-                    evaluation_run_id=step.evaluation_run_id,
-                    project_id=step.project_id,
-                    project_execution_id=exec_id,
-                    status=step_status,
-                    correlation_id=corr_id,
-                    started_at=now,
-                    completed_at=datetime.now(UTC),
-                )
-                await self.link_repo.create(link)
-            else:
-                await self.link_repo.update_status(
-                    existing_link.id,
-                    status=step_status,
-                    completed_at=datetime.now(UTC),
-                )
 
-            # Update step and dispatch records
+            # Update step and dispatch records (preserve COMPLETED_WITH_FAILURES distinctly)
+            final_step_status = (
+                StepStatus.COMPLETED.value
+                if step_status == "COMPLETED"
+                else StepStatus.COMPLETED_WITH_FAILURES.value
+                if step_status == "COMPLETED_WITH_FAILURES"
+                else StepStatus.CANCELLED.value
+                if step_status == "CANCELLED"
+                else StepStatus.FAILED.value
+            )
             await self.step_repo.update_step(
                 step.id,
-                status=StepStatus.COMPLETED.value,
+                status=final_step_status,
                 output_reference=exec_id,
-                completed_at=datetime.now(UTC),
+                completed_at=completed_now,
+                result_status=step_status,
+                result_metrics=metrics,
+                evidence_references=evidence_refs,
+                errors=step_errors,
+                warnings=step_warnings,
+                execution_time_ms=execution_time_ms,
+                actual_cost_usd=actual_cost_usd,
+                is_simulated_cost=is_simulated_cost,
             )
             if self.dispatch_repo and dispatch_rec:
+                dispatch_terminal = (
+                    DispatchOutcomeStatus.CANCELLED.value
+                    if step_status == "CANCELLED"
+                    else DispatchOutcomeStatus.FAILED.value
+                    if step_status == "FAILED"
+                    else DispatchOutcomeStatus.SUCCEEDED.value
+                )
                 await self.dispatch_repo.update_status(
                     dispatch_rec.id,
-                    dispatch_status=DispatchOutcomeStatus.SUCCEEDED.value,
+                    dispatch_status=dispatch_terminal,
                 )
             if self.event_repo:
                 await self.event_repo.record_event(
                     evaluation_run_id=step.evaluation_run_id,
-                    event_type=EvaluationEventType.DISPATCH_SUCCEEDED.value,
-                    payload={"step_id": step.id, "project_id": step.project_id, "execution_id": exec_id},
+                    event_type=(
+                        EvaluationEventType.DISPATCH_FAILED.value
+                        if step_status == "FAILED"
+                        else EvaluationEventType.DISPATCH_SUCCEEDED.value
+                    ),
+                    payload={"step_id": step.id, "project_id": step.project_id, "execution_id": exec_id, "status": step_status},
                 )
 
             return response
@@ -1241,12 +1380,34 @@ class StepDispatcher:
             is_ambiguous = getattr(exc, "details", {}).get("ambiguous_outcome", True)
             error_code = "OUTCOME_UNKNOWN" if is_ambiguous else "TIMEOUT"
             status_val = StepStatus.OUTCOME_UNKNOWN.value if is_ambiguous else StepStatus.FAILED.value
+            link_status = "OUTCOME_UNKNOWN" if is_ambiguous else "FAILED"
+            completed_now = datetime.now(UTC)
+            await self._finalize_active_link(
+                active_link=active_link,
+                project_id=step.project_id,
+                exec_id=None,
+                status=link_status,
+                completed_at=completed_now,
+            )
 
+            unknown_errors = [
+                f"Ambiguous downstream timeout ({step.project_id}): {exc}. "
+                "Outcome unknown; blind re-dispatch suppressed to prevent duplicate executions."
+            ]
+            unknown_warnings = ["Downstream state requires manual or reconciliation inspection."]
             await self.step_repo.update_step(
                 step.id,
                 status=status_val,
                 error_code=error_code,
-                completed_at=datetime.now(UTC),
+                completed_at=completed_now,
+                result_status=link_status,
+                result_metrics={},
+                evidence_references=[],
+                errors=unknown_errors,
+                warnings=unknown_warnings,
+                execution_time_ms=0,
+                actual_cost_usd=0.0,
+                is_simulated_cost=True,
             )
             if self.dispatch_repo and dispatch_rec:
                 await self.dispatch_repo.update_status(
@@ -1267,15 +1428,12 @@ class StepDispatcher:
                 correlation_id=corr_id,
                 project_id=ProjectIdentifier(step.project_id),
                 project_execution_id=f"ambiguous_{step.id}",
-                status="OUTCOME_UNKNOWN",
+                status=link_status,
                 metrics={},
                 artifacts=[],
                 evidence_references=[],
-                errors=[
-                    f"Ambiguous downstream timeout ({step.project_id}): {exc}. "
-                    "Outcome unknown; blind re-dispatch suppressed to prevent duplicate executions."
-                ],
-                warnings=["Downstream state requires manual or reconciliation inspection."],
+                errors=unknown_errors,
+                warnings=unknown_warnings,
                 execution_time_ms=0,
                 actual_cost_usd=0.0,
                 is_simulated_cost=True,
@@ -1283,11 +1441,28 @@ class StepDispatcher:
 
         except Exception as exc:
             logger.error("Step %s failed: %s", step.step_name, exc)
+            failed_errors = [str(exc)]
+            completed_now = datetime.now(UTC)
+            await self._finalize_active_link(
+                active_link=active_link,
+                project_id=step.project_id,
+                exec_id=None,
+                status="FAILED",
+                completed_at=completed_now,
+            )
             await self.step_repo.update_step(
                 step.id,
                 status=StepStatus.FAILED.value,
                 error_code=type(exc).__name__,
-                completed_at=datetime.now(UTC),
+                completed_at=completed_now,
+                result_status="FAILED",
+                result_metrics={},
+                evidence_references=[],
+                errors=failed_errors,
+                warnings=[],
+                execution_time_ms=0,
+                actual_cost_usd=0.0,
+                is_simulated_cost=True,
             )
             if self.dispatch_repo and dispatch_rec:
                 await self.dispatch_repo.update_status(
@@ -1312,7 +1487,7 @@ class StepDispatcher:
                 metrics={},
                 artifacts=[],
                 evidence_references=[],
-                errors=[str(exc)],
+                errors=failed_errors,
                 warnings=[],
                 execution_time_ms=0,
                 actual_cost_usd=0.0,

@@ -220,6 +220,7 @@ def test_quality_profile_p03_pointwise_measured():
         project_execution_id="eval_point_001",
         status="COMPLETED",
         metrics={
+            "provider": "openai",
             "weighted_overall_score": 4.5,
             "overall_score": 4.5,
             "score_relevance": 5,
@@ -232,7 +233,7 @@ def test_quality_profile_p03_pointwise_measured():
         warnings=[],
         execution_time_ms=15,
         actual_cost_usd=0.0002,
-        is_simulated_cost=True,
+        is_simulated_cost=False,
     )
     result = agg.assemble_unified_result(
         evaluation_run_id="run_test_001",
@@ -266,6 +267,7 @@ def test_quality_profile_p03_pairwise_measured():
         project_execution_id="eval_pair_001",
         status="COMPLETED",
         metrics={
+            "provider": "openai",
             "final_winner": "A_WINS",
             "swap_consistent": 1,
             "position_bias_detected": 0,
@@ -276,7 +278,7 @@ def test_quality_profile_p03_pairwise_measured():
         warnings=[],
         execution_time_ms=22,
         actual_cost_usd=0.0004,
-        is_simulated_cost=True,
+        is_simulated_cost=False,
     )
     result = agg.assemble_unified_result(
         evaluation_run_id="run_test_002",

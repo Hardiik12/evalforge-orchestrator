@@ -86,7 +86,7 @@ def test_aggregator_quality_profile():
             project_id=ProjectIdentifier.PROJECT_03_JUDGE,
             project_execution_id="judge_p03_1",
             status="COMPLETED",
-            metrics={"overall_score": 4.5, "confidence": 0.89},
+            metrics={"provider": "openai", "overall_score": 4.5, "confidence": 0.89},
             artifacts=[],
             evidence_references=["art_p03"],
             errors=[],

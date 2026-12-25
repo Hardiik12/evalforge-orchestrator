@@ -141,28 +141,70 @@ async def get_evaluation_summary(
     if not run:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Run {evaluation_run_id} not found")
 
-    # Build response from execution links and steps
+    # Reconstruct per-project results from persisted WorkflowStep result fields (with link fallback)
     from app.contracts.enums import ExecutionStatus, ProjectIdentifier, WorkflowTopology
     from app.contracts.responses import EvidenceArtifact, ProjectExecutionResponse
 
+    links_by_project = {link.project_id: link for link in run.service_links}
     project_results: dict[str, ProjectExecutionResponse] = {}
+    for step in run.workflow_steps:
+        link = links_by_project.get(step.project_id)
+        if step.result_status or step.result_metrics is not None or step.status in ("SKIPPED", "OUTCOME_UNKNOWN", "FAILED", "COMPLETED_WITH_FAILURES"):
+            derived_status = step.result_status or (
+                "COMPLETED"
+                if step.status == "COMPLETED"
+                else "COMPLETED_WITH_FAILURES"
+                if step.status == "COMPLETED_WITH_FAILURES"
+                else "SKIPPED"
+                if step.status in ("SKIPPED", "CANCELLED")
+                else "OUTCOME_UNKNOWN"
+                if step.status == "OUTCOME_UNKNOWN"
+                else "FAILED"
+            )
+            project_results[step.project_id] = ProjectExecutionResponse(
+                contract_version="1.0.0",
+                evaluation_run_id=run.id,
+                correlation_id=(link.correlation_id if link else f"step_{step.id}"),
+                project_id=ProjectIdentifier(step.project_id),
+                project_execution_id=(
+                    step.output_reference
+                    or (link.project_execution_id if link else f"step_{step.id}")
+                ),
+                status=derived_status,
+                metrics=(step.result_metrics if step.result_metrics is not None else {}),
+                artifacts=[],
+                evidence_references=(
+                    step.evidence_references
+                    if step.evidence_references is not None
+                    else ([link.project_execution_id] if link else [])
+                ),
+                errors=(step.errors if step.errors is not None else []),
+                warnings=(step.warnings if step.warnings is not None else []),
+                execution_time_ms=(step.execution_time_ms if step.execution_time_ms is not None else 0),
+                actual_cost_usd=(step.actual_cost_usd if step.actual_cost_usd is not None else 0.0),
+                is_simulated_cost=(
+                    step.is_simulated_cost if step.is_simulated_cost is not None else True
+                ),
+            )
+
     for link in run.service_links:
-        project_results[link.project_id] = ProjectExecutionResponse(
-            contract_version="1.0.0",
-            evaluation_run_id=run.id,
-            correlation_id=link.correlation_id,
-            project_id=ProjectIdentifier(link.project_id),
-            project_execution_id=link.project_execution_id,
-            status="COMPLETED" if link.status == "COMPLETED" else "FAILED",
-            metrics={},
-            artifacts=[],
-            evidence_references=[link.project_execution_id],
-            errors=[],
-            warnings=[],
-            execution_time_ms=10,
-            actual_cost_usd=0.0,
-            is_simulated_cost=True,
-        )
+        if link.project_id not in project_results:
+            project_results[link.project_id] = ProjectExecutionResponse(
+                contract_version="1.0.0",
+                evaluation_run_id=run.id,
+                correlation_id=link.correlation_id,
+                project_id=ProjectIdentifier(link.project_id),
+                project_execution_id=link.project_execution_id,
+                status="COMPLETED" if link.status == "COMPLETED" else "FAILED",
+                metrics={},
+                artifacts=[],
+                evidence_references=[link.project_execution_id],
+                errors=[],
+                warnings=[],
+                execution_time_ms=0,
+                actual_cost_usd=0.0,
+                is_simulated_cost=True,
+            )
 
     evidence_artifacts = [
         EvidenceArtifact(
@@ -179,6 +221,28 @@ async def get_evaluation_summary(
         for a in run.artifacts
     ]
 
+    total_tokens = sum(
+        int(res.metrics.get("tokens", res.metrics.get("total_tokens", 0)) or 0)
+        for res in project_results.values()
+    )
+    total_cost_usd = sum(res.actual_cost_usd for res in project_results.values())
+    is_sim_cost = (
+        all(res.is_simulated_cost for res in project_results.values())
+        if project_results
+        else True
+    )
+    summary_limitations: list[str] = []
+    p03_res = project_results.get(ProjectIdentifier.PROJECT_03_JUDGE.value)
+    if p03_res and p03_res.is_simulated_cost:
+        summary_limitations.append(
+            "Project 03 executed in simulated mode; live LLM judge evaluation was not performed."
+        )
+    p05_res = project_results.get(ProjectIdentifier.PROJECT_05_SAFETY_REDTEAM.value)
+    if p05_res and p05_res.is_simulated_cost:
+        summary_limitations.append(
+            "Project 05 executed in simulated mode; live safety verification was not performed."
+        )
+
     return service.aggregator.assemble_unified_result(
         evaluation_run_id=run.id,
         workflow_name=run.configuration.get("workflow_name", "evaluation_workflow"),
@@ -186,6 +250,10 @@ async def get_evaluation_summary(
         overall_status=ExecutionStatus(run.status),
         project_results=project_results,
         evidence_artifacts=evidence_artifacts,
+        total_tokens=total_tokens,
+        total_cost_usd=total_cost_usd,
+        is_simulated_cost=is_sim_cost,
+        limitations=summary_limitations,
         created_at=run.created_at.isoformat(),
         completed_at=run.completed_at.isoformat() if run.completed_at else None,
     )

@@ -149,7 +149,7 @@ async def test_live_topology_a_p03_orchestrator(async_session: AsyncSession):
 
     result = await svc.execute_workflow(run.id)
     assert result.overall_status == ExecutionStatus.COMPLETED
-    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert result.quality_profile.retrieval_quality.measurement_status == MeasurementStatus.NOT_EXECUTED
 
 
@@ -187,7 +187,7 @@ async def test_live_topology_b_p01_p03_orchestrator(async_session: AsyncSession)
 
     assert result.overall_status == ExecutionStatus.COMPLETED
     assert result.quality_profile.retrieval_quality.measurement_status == MeasurementStatus.MEASURED
-    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert result.quality_profile.factual_groundedness.measurement_status == MeasurementStatus.NOT_EXECUTED
 
 
@@ -229,7 +229,7 @@ async def test_live_topology_c_p01_p02_p03_orchestrator(async_session: AsyncSess
     assert result.overall_status == ExecutionStatus.COMPLETED
     assert result.quality_profile.retrieval_quality.measurement_status == MeasurementStatus.MEASURED
     assert result.quality_profile.factual_groundedness.measurement_status == MeasurementStatus.MEASURED
-    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
 
 
 @pytest.mark.anyio
@@ -277,5 +277,5 @@ async def test_live_topology_d_p02_p03_orchestrator(async_session: AsyncSession)
     assert result.overall_status == ExecutionStatus.COMPLETED
     assert result.quality_profile.retrieval_quality.measurement_status == MeasurementStatus.NOT_EXECUTED
     assert result.quality_profile.factual_groundedness.measurement_status == MeasurementStatus.MEASURED
-    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert result.quality_profile.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
 

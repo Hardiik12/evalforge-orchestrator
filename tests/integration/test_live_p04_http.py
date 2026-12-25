@@ -270,7 +270,7 @@ async def test_live_full_four_services_orchestrator(async_session: AsyncSession)
     qp = result.quality_profile
     assert qp.retrieval_quality.measurement_status == MeasurementStatus.MEASURED
     assert qp.factual_groundedness.measurement_status == MeasurementStatus.MEASURED
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert qp.prompt_robustness_and_determinism.measurement_status == MeasurementStatus.SIMULATED
     assert qp.safety_resilience.measurement_status == MeasurementStatus.NOT_EXECUTED
 

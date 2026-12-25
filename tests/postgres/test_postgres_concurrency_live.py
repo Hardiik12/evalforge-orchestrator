@@ -242,8 +242,14 @@ async def test_pg_concurrent_dispatch_claiming_skip_locked(pg_engine):
     run_id = f"evr_dispatch_conc_{uuid.uuid4().hex[:8]}"
     now = datetime.now(UTC)
 
-    # Setup run and 2 pending dispatches
+    # Setup run and 2 pending dispatches (truncate prior test leftovers)
     async with session_factory() as session:
+        await session.execute(
+            text(
+                "TRUNCATE evaluation_events, dispatch_records, idempotency_records, "
+                "evidence_artifacts, workflow_steps, service_execution_links, evaluation_runs CASCADE;"
+            )
+        )
         run = EvaluationRun(
             id=run_id,
             workflow_type=WorkflowTopology.TOPOLOGY_FULL.value,
@@ -297,7 +303,7 @@ async def test_pg_concurrent_dispatch_claiming_skip_locked(pg_engine):
 
 @pytest.mark.anyio
 async def test_pg_worker_lease_expiration_and_recovery(pg_session: AsyncSession):
-    """Verify expired leases are detected and recovered back to PENDING for new workers."""
+    """Verify safe stale-lease recovery: pre-dispatch retries, post-dispatch becomes OUTCOME_UNKNOWN."""
     run_id = f"evr_lease_{uuid.uuid4().hex[:8]}"
     now = datetime.now(UTC)
     expired_lease = now - timedelta(seconds=120)
@@ -312,16 +318,17 @@ async def test_pg_worker_lease_expiration_and_recovery(pg_session: AsyncSession)
     )
     pg_session.add(run)
 
-    step = WorkflowStep(id="stp_lease", evaluation_run_id=run_id, project_id="p04", step_name="s", status="RUNNING")
-    pg_session.add(step)
+    step_pre = WorkflowStep(id=f"stp_pre_{uuid.uuid4().hex[:6]}", evaluation_run_id=run_id, project_id="p04", step_name="s_pre", status="PENDING")
+    step_post = WorkflowStep(id=f"stp_post_{uuid.uuid4().hex[:6]}", evaluation_run_id=run_id, project_id="p05", step_name="s_post", status="RUNNING")
+    pg_session.add_all([step_pre, step_post])
 
-    # Dispatch record with expired lease from a crashed worker
-    dsp = DispatchRecord(
-        id="dsp_expired",
+    # Pre-dispatch expired CLAIMED lease (never sent downstream)
+    dsp_pre = DispatchRecord(
+        id=f"dsp_pre_{uuid.uuid4().hex[:6]}",
         evaluation_run_id=run_id,
-        workflow_step_id="stp_lease",
-        dispatch_key="key_expired_lease",
-        payload_hash="h_exp",
+        workflow_step_id=step_pre.id,
+        dispatch_key=f"key_pre_{uuid.uuid4().hex[:6]}",
+        payload_hash="h_pre",
         dispatch_status="CLAIMED",
         attempt_count=1,
         claimed_by="crashed_worker_999",
@@ -329,17 +336,45 @@ async def test_pg_worker_lease_expiration_and_recovery(pg_session: AsyncSession)
         lease_expires_at=expired_lease,
         next_attempt_at=now,
     )
-    pg_session.add(dsp)
+    # Post-dispatch expired DISPATCHED lease (request may have reached downstream)
+    dsp_post = DispatchRecord(
+        id=f"dsp_post_{uuid.uuid4().hex[:6]}",
+        evaluation_run_id=run_id,
+        workflow_step_id=step_post.id,
+        dispatch_key=f"key_post_{uuid.uuid4().hex[:6]}",
+        payload_hash="h_post",
+        dispatch_status="DISPATCHED",
+        attempt_count=1,
+        claimed_by="crashed_worker_888",
+        claimed_at=expired_lease,
+        lease_expires_at=expired_lease,
+        next_attempt_at=now,
+    )
+    pg_session.add_all([dsp_pre, dsp_post])
     await pg_session.commit()
 
     repo = DispatchRepository(pg_session)
 
-    # 1. New worker claims next dispatch -> should reclaim the expired lease!
+    # 1. claim_next_dispatch must NOT blindly reclaim expired CLAIMED/DISPATCHED leases
+    premature_claim = await repo.claim_next_dispatch(worker_id="active_worker_001", lease_duration_seconds=60)
+    assert premature_claim is None
+
+    # 2. Explicit safe recovery transitions pre-dispatch -> PENDING, post-dispatch -> OUTCOME_UNKNOWN
+    report = await repo.recover_stale_leases_detailed(max_attempts=3)
+    await pg_session.commit()
+    assert report.retried_pre_dispatch >= 1
+    assert report.marked_outcome_unknown >= 1
+
+    refreshed_post = await repo.get_by_id(dsp_post.id)
+    assert refreshed_post is not None
+    assert refreshed_post.dispatch_status == "OUTCOME_UNKNOWN"
+    assert refreshed_post.last_error_code == "LEASE_EXPIRED_POST_DISPATCH"
+
+    # 3. Only the safe pre-dispatch record is reclaimed by a new worker
     new_claim = await repo.claim_next_dispatch(worker_id="active_worker_001", lease_duration_seconds=60)
     await pg_session.commit()
-
     assert new_claim is not None
-    assert new_claim.id == "dsp_expired"
+    assert new_claim.id == dsp_pre.id
     assert new_claim.claimed_by == "active_worker_001"
     assert new_claim.attempt_count == 2
     assert new_claim.lease_expires_at > now

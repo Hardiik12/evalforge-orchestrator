@@ -121,7 +121,12 @@ class Settings(BaseSettings):
                         )
         return self
 
-    # Storage path for evidence artifacts
+    # Optional in-process durable dispatch worker (disabled by default to avoid racing inline /execute)
+    ENABLE_DISPATCH_WORKER: bool = False
+    DISPATCH_WORKER_POLL_INTERVAL_SECONDS: float = 1.0
+    DISPATCH_WORKER_LEASE_SECONDS: int = 60
+
+    # Artifact Storage
     ARTIFACT_STORAGE_PATH: str = "./storage/artifacts"
 
     @property

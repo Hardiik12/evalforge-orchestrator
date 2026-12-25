@@ -576,7 +576,7 @@ async def test_topology_b_five_dimension_independent_evaluation(async_session: A
     assert qp.factual_groundedness.measurement_status == MeasurementStatus.MEASURED
     assert qp.factual_groundedness.raw_score == 1.0  # supported_rate
 
-    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.MEASURED
+    assert qp.qualitative_rubric_alignment.measurement_status == MeasurementStatus.SIMULATED
     assert qp.qualitative_rubric_alignment.raw_score == 5.0  # judge score
 
     assert qp.prompt_robustness_and_determinism.measurement_status == MeasurementStatus.SIMULATED

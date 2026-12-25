@@ -5,7 +5,9 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -143,6 +145,14 @@ class WorkflowStep(Base):
     input_reference: Mapped[str | None] = mapped_column(String(256), nullable=True)
     output_reference: Mapped[str | None] = mapped_column(String(256), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    result_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result_metrics: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    evidence_references: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    errors: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    warnings: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    execution_time_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_simulated_cost: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
